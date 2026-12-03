@@ -48,7 +48,7 @@ logger = logging.getLogger(__name__)
 _benchmark_runs: dict[str, "BenchmarkRun"] = {}
 
 # Valid prompt lengths for single request tests
-VALID_PROMPT_LENGTHS = [1024, 4096, 8192, 16384, 32768, 65536, 131072, 200000]
+VALID_PROMPT_LENGTHS = [1024, 4096, 8192, 16384, 32768, 65536, 131072]
 
 # Default token generation length for any request. Runs at a different
 # length stay out of the community leaderboard (see run_benchmark).
