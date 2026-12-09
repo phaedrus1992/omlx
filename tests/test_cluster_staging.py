@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Staging must send each Mac its layers' shards and nothing else."""
 
+import itertools
 import json
 import os
 import struct
@@ -17,10 +18,11 @@ from omlx.cluster.staging import (
     _REMOTE_INSTALL_SNIPPET,
     ShardInfo,
     _indexed_shards,
-    _local_file_sizes,
+    _is_safe_relative_filename,
     fabric_transfer_address,
     home_relative_model_path,
     index_shards,
+    local_file_sizes,
     plan_cluster_staging,
     plan_staging,
     scp_copy,
@@ -93,44 +95,24 @@ def _add_nested_auxiliary_shard(root):
     index_path.write_text(json.dumps(payload))
 
 
-def test_index_shards_treats_a_nested_index_entry_as_auxiliary(tmp_path):
+@pytest.mark.parametrize("read_shards", [index_shards, _indexed_shards])
+def test_a_nested_index_entry_is_an_auxiliary_shard(tmp_path, read_shards):
     root = _model(tmp_path / "m", layers=8, per_file=2, with_index=True)
     _add_nested_auxiliary_shard(root)
 
-    shards = index_shards(root)
+    shards = read_shards(root)
     aux = next(s for s in shards if s.name == "optiq/optiq_vision.safetensors")
     assert aux.layers == frozenset()
     assert aux.has_shared_tensors is True
-    # A decoder layer file's own layer numbers must be untouched by the
-    # vision file's "blocks.N" tensor names, which reuse the same 0-2 range.
+    assert aux.size_bytes > 0
     layered = {s.name: sorted(s.layers) for s in shards if s.layers}
     assert layered["model-00000.safetensors"] == [0, 1]
 
 
-def test_indexed_shards_does_not_reject_a_nested_index_entry(tmp_path):
-    root = _model(tmp_path / "m", layers=8, per_file=2, with_index=True)
-    _add_nested_auxiliary_shard(root)
-
-    shards = _indexed_shards(root)
-    aux = next(s for s in shards if s.name == "optiq/optiq_vision.safetensors")
-    assert aux.has_shared_tensors is True
-    assert aux.size_bytes > 0
-
-
 @pytest.mark.parametrize(
-    "filename",
-    [
-        "../escape.safetensors",
-        "/etc/passwd",
-        "a/../../b.safetensors",
-        "",
-        "a/b/c.safetensors",
-        "a//b.safetensors",
-        "./a.safetensors",
-        ".cache/a.safetensors",
-    ],
+    "filename", ["../escape.safetensors", "/etc/passwd", ".cache/a.safetensors"]
 )
-def test_indexed_shards_rejects_names_the_size_walk_cannot_match(tmp_path, filename):
+def test_indexed_shards_rejects_an_unsafe_index_name(tmp_path, filename):
     root = tmp_path / "m"
     root.mkdir()
     (root / "model.safetensors.index.json").write_text(
@@ -138,6 +120,33 @@ def test_indexed_shards_rejects_names_the_size_walk_cannot_match(tmp_path, filen
     )
     with pytest.raises(ValueError, match="unsafe"):
         _indexed_shards(root)
+
+
+def test_the_filename_check_accepts_exactly_the_names_the_size_walk_returns(tmp_path):
+    segments = ["", ".", "..", ".hidden", "a", "b.safetensors"]
+    names = {
+        "/".join(parts)
+        for depth in (1, 2, 3)
+        for parts in itertools.product(segments, repeat=depth)
+    }
+    names |= {f"/{name}" for name in names}
+
+    for number, name in enumerate(sorted(names)):
+        root = tmp_path / f"root{number}"
+        root.mkdir()
+        parts = Path(name).parts
+        if _is_safe_relative_filename(name):
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_bytes(b"x")
+            assert set(local_file_sizes(root)) == {name}
+        elif (
+            not name.startswith("/")
+            and ".." not in parts
+            and name.rsplit("/", 1)[-1] not in {"", ".", ".."}
+        ):
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_bytes(b"x")
+            assert name not in local_file_sizes(root)
 
 
 def test_a_stage_gets_only_its_shards_plus_shared(tmp_path):
@@ -406,7 +415,57 @@ def test_remote_install_creates_a_missing_nested_parent_directory(tmp_path):
     assert final.read_bytes() == b"complete"
 
 
-def test_local_file_sizes_finds_a_one_level_nested_shard(tmp_path):
+def _run_install_snippet(temporary, final):
+    return subprocess.run(
+        [sys.executable, "-c", _REMOTE_INSTALL_SNIPPET, str(temporary), str(final), "1"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_remote_install_refuses_a_symlinked_subdirectory(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    root = tmp_path / "model"
+    root.mkdir()
+    (root / "optiq").symlink_to(outside)
+    temporary = root / ".omlx-stage-test.part"
+    temporary.write_bytes(b"x")
+
+    result = _run_install_snippet(temporary, root / "optiq" / "optiq_vision.safetensors")
+
+    assert result.returncode != 0
+    assert "symlink" in result.stderr
+    assert list(outside.iterdir()) == []
+
+
+def test_remote_install_accepts_a_symlinked_model_root(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    root = tmp_path / "model"
+    root.symlink_to(real)
+    temporary = root / ".omlx-stage-test.part"
+    temporary.write_bytes(b"x")
+
+    result = _run_install_snippet(temporary, root / "model-00000.safetensors")
+
+    assert result.returncode == 0, result.stderr
+    assert (real / "model-00000.safetensors").read_bytes() == b"x"
+
+
+def _snippet_file_sizes(root):
+    result = subprocess.run(
+        [sys.executable, "-c", _REMOTE_FILE_SIZES_SNIPPET, str(root)],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    return json.loads(result.stdout)
+
+
+@pytest.mark.parametrize("read_sizes", [local_file_sizes, _snippet_file_sizes])
+def test_the_size_walk_finds_a_one_level_nested_shard(tmp_path, read_sizes):
     root = tmp_path / "m"
     root.mkdir()
     (root / "model-00000.safetensors").write_bytes(b"12345")
@@ -415,30 +474,10 @@ def test_local_file_sizes_finds_a_one_level_nested_shard(tmp_path):
     (root / ".cache").mkdir()
     (root / ".cache" / "ignored").write_bytes(b"x")
 
-    sizes = _local_file_sizes(root)
-
-    assert sizes["model-00000.safetensors"] == 5
-    assert sizes["optiq/optiq_vision.safetensors"] == 3
-    assert not any(name.startswith(".cache") for name in sizes)
-
-
-def test_remote_file_sizes_snippet_finds_a_one_level_nested_shard(tmp_path):
-    root = tmp_path / "m"
-    root.mkdir()
-    (root / "model-00000.safetensors").write_bytes(b"12345")
-    (root / "optiq").mkdir()
-    (root / "optiq" / "optiq_vision.safetensors").write_bytes(b"123")
-
-    result = subprocess.run(
-        [sys.executable, "-c", _REMOTE_FILE_SIZES_SNIPPET, str(root)],
-        capture_output=True,
-        check=True,
-        text=True,
-    )
-
-    sizes = json.loads(result.stdout)
-    assert sizes["model-00000.safetensors"] == 5
-    assert sizes["optiq/optiq_vision.safetensors"] == 3
+    assert read_sizes(root) == {
+        "model-00000.safetensors": 5,
+        "optiq/optiq_vision.safetensors": 3,
+    }
 
 
 def test_rank_validation_allows_unrelated_indexed_shards_to_be_absent(tmp_path):
@@ -515,6 +554,21 @@ def test_manifest_reads_the_exact_model_path_on_local_and_remote(tmp_path, monke
     assert manifest["ready"] is True
     assert all(node["missing_files"] == 0 for node in manifest["nodes"])
     assert remote_calls == [("Studio.local", home_relative_model_path(str(root)))]
+
+
+def test_manifest_sees_a_nested_shard_already_on_a_local_node(tmp_path):
+    root = _model(tmp_path / "m", layers=4, per_file=2, with_index=True)
+    _add_nested_auxiliary_shard(root)
+
+    class A:
+        node_id = "mbp"
+        start_layer = 0
+        end_layer = 4
+
+    manifest = stage_manifest(root, [A()], {"mbp": "127.0.0.1"})
+
+    assert manifest["ready"] is True
+    assert manifest["nodes"][0]["missing_files"] == 0
 
 
 def test_manifest_is_not_ready_when_a_remote_sidecar_is_missing(
@@ -614,6 +668,43 @@ def test_remote_staging_pushes_weights_and_sidecars_to_the_named_node(
     assert "model-00002.safetensors" in copied
     assert "model-00000.safetensors" not in copied
     assert any(status == "copied" for _name, status, _size in progress)
+
+
+def test_remote_staging_pushes_a_nested_auxiliary_shard(tmp_path, monkeypatch):
+    from omlx.cluster.staging import stage_remote_files
+
+    root = _model(tmp_path / "source", layers=4, per_file=2, with_index=True)
+    _add_nested_auxiliary_shard(root)
+    plan = plan_staging(
+        root,
+        node_id="studio",
+        start_layer=2,
+        end_layer=4,
+        present={},
+        shards=index_shards(root),
+    )
+    landed = {}
+    pushes = []
+
+    def fake_transfer(*, destination_host, source_dir, destination_dir, filename):
+        pushes.append(filename)
+        landed[filename] = (root / filename).stat().st_size
+
+    monkeypatch.setattr(
+        "omlx.cluster.staging.check_disk_for_staging",
+        lambda *args, **kwargs: 100 * 1024**3,
+    )
+    result = stage_remote_files(
+        plan,
+        model_path=root,
+        destination_host="studio.local",
+        sidecars=sidecar_files(root),
+        transfer=fake_transfer,
+        present_reader=lambda _host, _path: dict(landed),
+    )
+
+    assert result.ok
+    assert "optiq/optiq_vision.safetensors" in pushes
 
 
 def test_remote_staging_resumes_without_recopying_verified_files(

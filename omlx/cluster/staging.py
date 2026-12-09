@@ -193,20 +193,13 @@ def index_shards(model_path: str | Path) -> tuple[ShardInfo, ...]:
     shards = []
     for path in files:
         rel_name = str(path.relative_to(root))
-        names = names_by_file.get(rel_name) or names_by_file.get(path.name)
-        if names is None:
-            names = _safetensors_tensor_names(path)
         if _is_auxiliary_shard(rel_name):
-            shards.append(
-                ShardInfo(
-                    name=rel_name,
-                    size_bytes=path.stat().st_size,
-                    layers=frozenset(),
-                    has_shared_tensors=True,
-                )
-            )
-            continue
-        layers, shared = _shard_coverage(names)
+            layers, shared = frozenset(), True
+        else:
+            names = names_by_file.get(rel_name)
+            if names is None:
+                names = _safetensors_tensor_names(path)
+            layers, shared = _shard_coverage(names)
         shards.append(
             ShardInfo(
                 name=rel_name,
@@ -302,16 +295,9 @@ def _indexed_shards(model_path: str | Path) -> tuple[ShardInfo, ...] | None:
     for filename, names in sorted(names_by_file.items()):
         path = root / filename
         if _is_auxiliary_shard(filename):
-            shards.append(
-                ShardInfo(
-                    name=filename,
-                    size_bytes=path.stat().st_size if path.is_file() else 0,
-                    layers=frozenset(),
-                    has_shared_tensors=True,
-                )
-            )
-            continue
-        layers, shared = _shard_coverage(names)
+            layers, shared = frozenset(), True
+        else:
+            layers, shared = _shard_coverage(names)
         shards.append(
             ShardInfo(
                 name=filename,
@@ -607,11 +593,7 @@ def stage_manifest(
             destination = Path(
                 (path_map or {}).get(assignment.node_id, remote_dir)
             ).expanduser()
-            present_by_node[assignment.node_id] = {
-                path.name: path.stat().st_size
-                for path in (destination.iterdir() if destination.is_dir() else ())
-                if path.is_file()
-            }
+            present_by_node[assignment.node_id] = local_file_sizes(destination)
         else:
             peer_dir = remote_model_dir(
                 ssh_target, (path_map or {}).get(assignment.node_id, portable)
@@ -681,8 +663,11 @@ _REMOTE_INSTALL_SNIPPET = (
     "\nif expected >= 0 and actual != expected:"
     "\n raise SystemExit(f'transferred size {actual} != expected {expected}')"
     # A nested shard needs its subdirectory; the first mkdir makes the root only.
+    # The temporary file sits in the root, so any other parent is the subdirectory.
     "\nparent=os.path.dirname(final)"
-    "\nif parent: os.makedirs(parent, exist_ok=True)"
+    "\nif parent != os.path.dirname(temporary):"
+    "\n if os.path.islink(parent): raise SystemExit(f'{parent} is a symlink')"
+    "\n os.makedirs(parent, exist_ok=True)"
     "\nos.replace(temporary,final)"
 )
 _REMOTE_DISCARD_SNIPPET = (
@@ -917,7 +902,7 @@ def scp_push(
             _discard_remote_staged_file(destination_host, temporary_path)
 
 
-def _local_file_sizes(model_dir: str | Path) -> dict[str, int]:
+def local_file_sizes(model_dir: str | Path) -> dict[str, int]:
     """Every model file's size, keyed by its path relative to ``model_dir``.
 
     The walk stops one level deep and skips dot directories, so it does not
@@ -1011,7 +996,10 @@ def scp_copy(
             )
             if result.returncode == 0:
                 final_local = destination / filename
-                final_local.parent.mkdir(parents=True, exist_ok=True)
+                if final_local.parent != destination:
+                    if final_local.parent.is_symlink():
+                        raise RuntimeError(f"{final_local.parent} is a symlink")
+                    final_local.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(temporary, final_local)
         finally:
             if temporary.exists():
@@ -1141,7 +1129,7 @@ def stage_files_from_source(
         )
 
     present = (
-        _local_file_sizes(destination_dir)
+        local_file_sizes(destination_dir)
         if is_local_host(destination_host)
         else remote_file_sizes(destination_host, destination_dir)
     )
@@ -1204,7 +1192,7 @@ def stage_files_from_source(
                     progress(name, "copied", expected[name])
 
     landed = (
-        _local_file_sizes(destination_dir)
+        local_file_sizes(destination_dir)
         if is_local_host(destination_host)
         else remote_file_sizes(destination_host, destination_dir)
     )
@@ -1288,7 +1276,7 @@ _REMOTE_FILE_SIZES_SNIPPET = (
     "\nif p.is_dir():"
     "\n for f in p.iterdir():"
     "\n  if f.is_file(): sizes[f.name]=f.stat().st_size"
-    # Same walk as _local_file_sizes.
+    # Same walk as local_file_sizes.
     "\n  elif f.is_dir() and not f.name.startswith('.'):"
     "\n   for n in f.iterdir():"
     "\n    if n.is_file(): sizes[f'{f.name}/{n.name}']=n.stat().st_size"
@@ -1405,9 +1393,9 @@ def stage_remote_files(
     source = Path(model_path).expanduser()
     destination_dir = destination_dir or str(source)
     expected = {
-        path.name: path.stat().st_size
-        for path in source.iterdir()
-        if path.is_file() and (path.name in plan.required or path.name in sidecars)
+        name: size
+        for name, size in local_file_sizes(source).items()
+        if name in plan.required or name in sidecars
     }
     present = present_reader(destination_host, destination_dir)
     missing = tuple(
