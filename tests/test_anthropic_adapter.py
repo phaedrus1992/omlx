@@ -919,7 +919,8 @@ class TestClientBudgetMarkerStripping:
         ),
         ([{"type": "other", "text": "dropped"}], []),
         ([{"type": "text", "text": ""}], [""]),
-        ([{"type": "text", "text": 123}], []),
+        ([{"type": "text"}], [""]),
+        (["bare", {"type": "text", "text": 123}], ["bare", "123"]),
         ([object()], []),
     ],
 )

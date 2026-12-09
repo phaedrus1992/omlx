@@ -101,16 +101,21 @@ def _content_block_to_dict(block: Any) -> dict[str, Any] | None:
     return None
 
 
+def _json_text(value: object) -> str:
+    """``value`` as text: a str as is, anything else JSON-encoded."""
+    return value if isinstance(value, str) else json.dumps(value)
+
+
 def _text_from_content_blocks(blocks: Iterable[object]) -> list[str]:
-    """Text of every text block, in order, with no filter applied."""
+    """Text of every text block and bare str in ``blocks``, in order."""
     texts: list[str] = []
     for block in blocks:
-        block_dict = _content_block_to_dict(block)
-        if block_dict is None or block_dict.get("type") != "text":
+        if isinstance(block, str):
+            texts.append(block)
             continue
-        text = block_dict.get("text")
-        if isinstance(text, str):
-            texts.append(text)
+        block_dict = _content_block_to_dict(block)
+        if block_dict is not None and block_dict.get("type") == "text":
+            texts.append(_json_text(block_dict.get("text", "")))
     return texts
 
 
@@ -849,24 +854,10 @@ def _extract_tool_result_content(
     if isinstance(content, str):
         result_text = content
     elif isinstance(content, list):
-        # List of content blocks
-        text_parts = []
-        for item in content:
-            if isinstance(item, str):
-                text_parts.append(item)
-                continue
-            item_dict = _content_block_to_dict(item)
-            if item_dict is not None and item_dict.get("type") == "text":
-                text = item_dict.get("text", "")
-                if isinstance(text, str):
-                    text_parts.append(text)
-        result_text = "\n".join(text_parts)
+        result_text = "\n".join(_text_from_content_blocks(content))
     elif isinstance(content, dict):
         if content.get("type") == "text":
-            text = content.get("text", "")
-            # A non-str text would reach truncation and the tokenizer as a
-            # raw int; stringify it so the caller gets text either way.
-            result_text = text if isinstance(text, str) else str(text)
+            result_text = _json_text(content.get("text", ""))
         else:
             result_text = json.dumps(content)
     else:

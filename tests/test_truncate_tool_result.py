@@ -11,7 +11,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from omlx.api.anthropic_models import ContentBlockText
 from omlx.api.anthropic_utils import (
     _extract_tool_result_content,
     truncate_tool_result,
@@ -235,9 +234,9 @@ class TestExtractToolResultContent:
         ("content", "expected"),
         [
             (["a", {"type": "text", "text": "b"}], "a\nb"),
-            ([ContentBlockText(type="text", text="model block")], "model block"),
-            ([{"type": "text", "text": 123}], ""),
-            ({"type": "text", "text": 123}, "123"),
+            ([{"type": "text", "text": 123}], "123"),
+            ([{"type": "text", "text": None}], "null"),
+            ({"type": "text", "text": None}, "null"),
         ],
     )
     def test_mixed_and_malformed_blocks(self, content, expected):
