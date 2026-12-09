@@ -903,3 +903,43 @@ class TestClientBudgetMarkerStripping:
         messages = convert_anthropic_to_internal(request)
 
         assert "<total_tokens>7 tokens left</total_tokens>" in messages[-1]["content"]
+
+
+@pytest.mark.parametrize(
+    ("blocks", "expected"),
+    [
+        ([], []),
+        (
+            [
+                ContentBlockText(type="text", text="see this "),
+                ContentBlockToolUse(type="tool_use", id="t1", name="Bash", input={}),
+                {"type": "text", "text": "tool"},
+            ],
+            ["see this ", "tool"],
+        ),
+        ([{"type": "other", "text": "dropped"}], []),
+        ([{"type": "text", "text": ""}], [""]),
+        ([{"type": "text", "text": 123}], []),
+        ([object()], []),
+    ],
+)
+def test_text_from_content_blocks(blocks, expected):
+    from omlx.api.anthropic_utils import _text_from_content_blocks
+
+    assert _text_from_content_blocks(blocks) == expected
+
+
+@pytest.mark.parametrize(
+    ("texts", "expected"),
+    [
+        (["x-anthropic-billing-header: abc", "real prompt"], "real prompt"),
+        (["a", "x-anthropic-billing-header: abc", "b"], "a\nb"),
+        (["x-anthropic-billing-header: 1", "x-anthropic-billing-header: 2"], ""),
+    ],
+)
+def test_extract_system_text_drops_billing_header_blocks(texts, expected):
+    from omlx.api.anthropic_models import SystemContent
+    from omlx.api.anthropic_utils import _extract_system_text
+
+    system = [SystemContent(type="text", text=text) for text in texts]
+    assert _extract_system_text(system) == expected

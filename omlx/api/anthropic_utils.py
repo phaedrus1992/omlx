@@ -101,13 +101,8 @@ def _content_block_to_dict(block: Any) -> dict[str, Any] | None:
     return None
 
 
-def _text_from_content_blocks(blocks: Iterable[Any]) -> list[str]:
-    """Text of every block whose normalized form is a text block, in order.
-
-    Returns raw, unfiltered text. Callers extracting system-prompt text must
-    still apply the billing-header filter and ``_strip_client_budget_markers``
-    themselves — this helper does not know which call site needs them.
-    """
+def _text_from_content_blocks(blocks: Iterable[object]) -> list[str]:
+    """Text of every text block, in order, with no filter applied."""
     texts: list[str] = []
     for block in blocks:
         block_dict = _content_block_to_dict(block)
