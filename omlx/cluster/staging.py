@@ -41,32 +41,36 @@ _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 DEFAULT_REMOTE_PYTHON = CLUSTER_PYTHON_SHIM
 
 
-def _validate_safe_relative_filename(filename: str) -> None:
-    """Reject a path that escapes the model root or names an absolute location.
+def _is_safe_relative_filename(filename: str) -> bool:
+    """Whether ``filename`` names a file in the model root or one subdirectory.
 
-    A one-level subdirectory is legitimate — OptiQ VLM checkpoints index
-    ``optiq/optiq_vision.safetensors`` alongside the numbered decoder shards —
-    so only ``..`` traversal and absolute paths are refused, not every
-    filename with a ``/`` in it.
+    OptiQ VLM checkpoints index ``optiq/optiq_vision.safetensors`` next to the
+    decoder shards. The size walks below read one level deep and skip dot
+    directories, so any other name could never match a staged size.
     """
 
     path = Path(filename)
-    if path.is_absolute() or not path.parts or ".." in path.parts:
+    parts = path.parts
+    return (
+        not path.is_absolute()
+        and path.as_posix() == filename
+        and 1 <= len(parts) <= 2
+        and ".." not in parts
+        and not (len(parts) == 2 and parts[0].startswith("."))
+    )
+
+
+def _validate_safe_relative_filename(filename: str) -> None:
+    if not _is_safe_relative_filename(filename):
         raise ValueError(f"unsafe filename: {filename!r}")
 
 
 def _is_auxiliary_shard(filename: str) -> bool:
-    """Whether ``filename`` sits outside the flat, pipeline-splittable shard set.
+    """Whether ``filename`` is a nested file outside the decoder-shard set.
 
-    Every decoder shard this module has ever staged lives flat in the model
-    root — that assumption is load-bearing throughout this file. A nested
-    path is therefore never a decoder shard by construction: it is an
-    auxiliary weight file the publisher deliberately separated out (e.g.
-    OptiQ's ``optiq/optiq_vision.safetensors``, a vision encoder). Its tensor
-    names cannot be trusted to carry a decoder layer index — a vision encoder
-    commonly reuses "blocks.N"/"layers.N" naming with its own, unrelated
-    numbering, so running it through ``_LAYER`` would attribute it to a
-    decoder layer by coincidence, not by fact.
+    Decoder shards sit flat in the model root. A nested file, such as a vision
+    encoder, reuses ``blocks.N`` names with its own numbering, so ``_LAYER``
+    must not read a decoder layer from it.
     """
 
     return len(Path(filename).parts) > 1
@@ -181,10 +185,7 @@ def index_shards(model_path: str | Path) -> tuple[ShardInfo, ...]:
                 filename = str(filename)
                 _validate_safe_relative_filename(filename)
                 names_by_file.setdefault(filename, []).append(str(tensor))
-                # The index may reference an auxiliary file outside the flat
-                # top-level glob above — e.g. OptiQ's
-                # optiq/optiq_vision.safetensors. Pick it up here so it is
-                # promised for staging rather than silently dropped.
+                # The glob above reads the model root only.
                 if filename not in file_names and (root / filename).is_file():
                     files.append(root / filename)
                     file_names.add(filename)
@@ -196,9 +197,6 @@ def index_shards(model_path: str | Path) -> tuple[ShardInfo, ...]:
         if names is None:
             names = _safetensors_tensor_names(path)
         if _is_auxiliary_shard(rel_name):
-            # See the matching comment in _indexed_shards: not part of the
-            # numbered decoder-shard set, so _LAYER below would attribute its
-            # tensor names to a decoder layer by coincidence, not by fact.
             shards.append(
                 ShardInfo(
                     name=rel_name,
@@ -304,14 +302,6 @@ def _indexed_shards(model_path: str | Path) -> tuple[ShardInfo, ...] | None:
     for filename, names in sorted(names_by_file.items()):
         path = root / filename
         if _is_auxiliary_shard(filename):
-            # An index entry outside the numbered decoder-shard set — e.g.
-            # OptiQ's optiq/optiq_vision.safetensors. model_discovery.py
-            # excludes these from completeness checks for the same reason
-            # (#2742): a vision encoder commonly reuses "blocks.N"/"layers.N"
-            # naming with its own unrelated numbering, so running its tensor
-            # names through _LAYER below would attribute them to a decoder
-            # layer by coincidence, not by fact. Ship the whole file to every
-            # rank instead, the same as any other non-layer-specific tensor.
             shards.append(
                 ShardInfo(
                     name=filename,
@@ -475,11 +465,11 @@ def remote_model_staging_inventory(
             shared = item["has_shared_tensors"] is True
         except (KeyError, TypeError, ValueError) as exc:
             raise RuntimeError(f"invalid shard entry from {ssh_target}") from exc
-        try:
-            _validate_safe_relative_filename(name)
-        except ValueError as exc:
-            raise RuntimeError(f"unsafe shard entry from {ssh_target}") from exc
-        if size_bytes < 0 or min(layers, default=0) < 0:
+        if (
+            not _is_safe_relative_filename(name)
+            or size_bytes < 0
+            or min(layers, default=0) < 0
+        ):
             raise RuntimeError(f"unsafe shard entry from {ssh_target}")
         shards.append(
             ShardInfo(
@@ -690,8 +680,7 @@ _REMOTE_INSTALL_SNIPPET = (
     "actual=os.path.getsize(temporary);"
     "\nif expected >= 0 and actual != expected:"
     "\n raise SystemExit(f'transferred size {actual} != expected {expected}')"
-    # final may nest one directory deep (e.g. optiq/optiq_vision.safetensors)
-    # — the initial mkdir -p only ever covered the model root.
+    # A nested shard needs its subdirectory; the first mkdir makes the root only.
     "\nparent=os.path.dirname(final)"
     "\nif parent: os.makedirs(parent, exist_ok=True)"
     "\nos.replace(temporary,final)"
@@ -931,10 +920,8 @@ def scp_push(
 def _local_file_sizes(model_dir: str | Path) -> dict[str, int]:
     """Every model file's size, keyed by its path relative to ``model_dir``.
 
-    One level deep only — a safetensors index can reference an auxiliary
-    shard in a subdirectory (e.g. OptiQ's optiq/optiq_vision.safetensors),
-    but nothing in the staging contract needs more than that, and unbounded
-    recursion would walk into .cache/huggingface's download bookkeeping.
+    The walk stops one level deep and skips dot directories, so it does not
+    read ``.cache/huggingface``. ``_is_safe_relative_filename`` matches it.
     """
 
     root = Path(model_dir).expanduser()
@@ -1131,16 +1118,8 @@ def stage_files_from_source(
     expected = dict(expected_sizes)
     # The caller supplies only this rank's required shards plus common
     # sidecars. Validate that contract here before any disk or network action.
-    def _unsafe_name(name: str) -> bool:
-        try:
-            _validate_safe_relative_filename(name)
-        except ValueError:
-            return True
-        return False
-
     if any(
-        not isinstance(name, str)
-        or _unsafe_name(name)
+        not _is_safe_relative_filename(name)
         or not isinstance(size, int)
         or isinstance(size, bool)
         or size < 0
@@ -1309,10 +1288,7 @@ _REMOTE_FILE_SIZES_SNIPPET = (
     "\nif p.is_dir():"
     "\n for f in p.iterdir():"
     "\n  if f.is_file(): sizes[f.name]=f.stat().st_size"
-    # One level deep only — matches _local_file_sizes: a safetensors index can
-    # reference an auxiliary shard in a subdirectory (e.g. OptiQ's
-    # optiq/optiq_vision.safetensors), but recursing further would walk into
-    # .cache/huggingface's download bookkeeping.
+    # Same walk as _local_file_sizes.
     "\n  elif f.is_dir() and not f.name.startswith('.'):"
     "\n   for n in f.iterdir():"
     "\n    if n.is_file(): sizes[f'{f.name}/{n.name}']=n.stat().st_size"

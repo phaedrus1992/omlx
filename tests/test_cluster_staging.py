@@ -82,13 +82,7 @@ def test_uses_the_index_when_present(tmp_path):
 
 
 def _add_nested_auxiliary_shard(root):
-    """OptiQ-style optiq/optiq_vision.safetensors, indexed but nested.
-
-    Its tensor names deliberately reuse "blocks.N" — the same naming a
-    decoder layer would use — to prove the nested file is never attributed
-    to a decoder layer by coincidence.
-    """
-
+    # The vision tensors reuse decoder-style "blocks.N" names on purpose.
     (root / "optiq").mkdir()
     vision_tensors = [f"vision_tower.blocks.{i}.attn.qkv.weight" for i in range(3)]
     _write_shard(root / "optiq", "optiq_vision.safetensors", vision_tensors)
@@ -114,8 +108,6 @@ def test_index_shards_treats_a_nested_index_entry_as_auxiliary(tmp_path):
 
 
 def test_indexed_shards_does_not_reject_a_nested_index_entry(tmp_path):
-    """Reproduces the "unsafe safetensors filename in index" crash directly."""
-
     root = _model(tmp_path / "m", layers=8, per_file=2, with_index=True)
     _add_nested_auxiliary_shard(root)
 
@@ -125,23 +117,20 @@ def test_indexed_shards_does_not_reject_a_nested_index_entry(tmp_path):
     assert aux.size_bytes > 0
 
 
-def test_indexed_shards_still_rejects_path_traversal(tmp_path):
-    root = _model(tmp_path / "m", layers=2, per_file=2, with_index=True)
-    index_path = root / "model.safetensors.index.json"
-    payload = json.loads(index_path.read_text())
-    payload["weight_map"]["evil.weight"] = "../../etc/passwd"
-    index_path.write_text(json.dumps(payload))
-
-    with pytest.raises(ValueError, match="unsafe"):
-        _indexed_shards(root)
-
-
 @pytest.mark.parametrize(
     "filename",
-    ["../escape.safetensors", "/etc/passwd", "a/../../b.safetensors", ""],
+    [
+        "../escape.safetensors",
+        "/etc/passwd",
+        "a/../../b.safetensors",
+        "",
+        "a/b/c.safetensors",
+        "a//b.safetensors",
+        "./a.safetensors",
+        ".cache/a.safetensors",
+    ],
 )
-def test_indexed_shards_rejects_traversal_and_absolute_names(tmp_path, filename):
-    """A filename that leaves the model root is refused, not just unsupported."""
+def test_indexed_shards_rejects_names_the_size_walk_cannot_match(tmp_path, filename):
     root = tmp_path / "m"
     root.mkdir()
     (root / "model.safetensors.index.json").write_text(
@@ -394,9 +383,6 @@ def test_remote_install_atomically_replaces_final_after_size_validation(tmp_path
 
 
 def test_remote_install_creates_a_missing_nested_parent_directory(tmp_path):
-    """final may nest one directory deep, e.g. optiq/optiq_vision.safetensors —
-    the initial ``mkdir -p`` on the model root does not cover it."""
-
     temporary = tmp_path / ".omlx-stage-test.part"
     final = tmp_path / "optiq" / "optiq_vision.safetensors"
     temporary.write_bytes(b"complete")
