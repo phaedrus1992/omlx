@@ -1,0 +1,3 @@
+[submodule "ds4-recipe"]
+	path = ds4-recipe
+	url = https://tangled.org/astrra.space/ds4-recipe
