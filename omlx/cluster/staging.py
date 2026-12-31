@@ -291,11 +291,6 @@ def _model_identity_digest(model_path: str | Path) -> str:
     return hasher.hexdigest()
 
 
-# Public name for the digest; the manifest endpoint and peer comparison in
-# ``modelsync.py`` share this exact identity definition with staging.
-model_identity_digest = _model_identity_digest
-
-
 def _indexed_shards(model_path: str | Path) -> tuple[ShardInfo, ...] | None:
     """Read the full shard map from the index even on a partially staged rank."""
 
@@ -1271,13 +1266,15 @@ def run_remote_python(
         if not path.is_absolute() or "\x00" in executable or len(executable) > 4096:
             raise ValueError("remote Python executable must be an absolute path")
         executable_word = shlex.quote(executable)
-    argv = [
-        "ssh",
-        *cluster_ssh_options(connect_timeout=10),
-        ssh_target,
-        f"{executable_word} -c {shlex.quote(snippet)} {shlex.quote(argument)}",
-    ]
-    result = run_ssh_retrying(argv, timeout=timeout)
+    result = run_ssh_retrying(
+        [
+            "ssh",
+            *cluster_ssh_options(connect_timeout=10),
+            ssh_target,
+            f"{executable_word} -c {shlex.quote(snippet)} {shlex.quote(argument)}",
+        ],
+        timeout=timeout,
+    )
     if result.returncode != 0:
         raise RuntimeError(
             f"could not {description} on {ssh_target}: {result.stderr.strip()[:200]}"
@@ -1514,13 +1511,22 @@ def free_disk_bytes(path: str | Path, *, ssh_target: str | None = None) -> int:
     """Free bytes on the filesystem holding ``path``, locally or on a peer."""
 
     if ssh_target and not is_local_host(ssh_target):
+        value = str(path)
+        if value == "~":
+            path_word = '"$HOME"'
+        elif value.startswith("~/"):
+            path_word = '"$HOME"/' + shlex.quote(value[2:])
+        else:
+            path_word = shlex.quote(value)
+        # Staging creates the destination, so df its nearest existing parent
+        # like the local branch does. A failed df reads as "unknown" space.
+        command = (
+            f"p={path_word}; "
+            'while [ ! -e "$p" ] && [ "$p" != "/" ]; do p=$(dirname "$p"); done; '
+            'df -k "$p" | tail -1'
+        )
         result = subprocess.run(
-            [
-                "ssh",
-                *cluster_ssh_options(connect_timeout=10),
-                ssh_target,
-                f"df -k {_remote_shell_path(path)} | tail -1",
-            ],
+            ["ssh", *cluster_ssh_options(connect_timeout=10), ssh_target, command],
             capture_output=True,
             text=True,
             check=False,
@@ -1575,11 +1581,11 @@ def check_disk_for_staging(
     if needed > available:
         where = plan.node_id or str(destination_dir)
         raise InsufficientDiskError(
-            f"{where} needs {plan.missing_bytes / 1024**3:.1f} GiB for its "
-            f"shards but has {available / 1024**3:.1f} GiB free "
-            f"(keeping {headroom_bytes / 1024**3:.0f} GiB for the system). "
+            f"{where} needs {plan.missing_bytes / 1024**3:.1f} GB for its "
+            f"shards but has {available / 1024**3:.1f} GB free "
+            f"(keeping {headroom_bytes / 1024**3:.0f} GB for the system). "
             f"Free up "
-            f"{(needed - available) / 1024**3:.1f} GiB, or give this node "
+            f"{(needed - available) / 1024**3:.1f} GB, or give this node "
             f"fewer layers."
         )
     return available

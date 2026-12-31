@@ -16,18 +16,15 @@ second implicit IP check behind it.
 
 from __future__ import annotations
 
-import logging
 import subprocess
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-logger = logging.getLogger(__name__)
-
 _MANAGED_IDENTITY = "~/.ssh/omlx_cluster"
-# Pause between attempts. mDNS for a .local peer fails in short bursts.
-_RETRY_DELAY_SECONDS = 0.5
+_SSH_PROBE_ATTEMPTS = 3
+_SSH_PROBE_RETRY_DELAY = 0.5
 
 
 def cluster_ssh_options(
@@ -96,41 +93,37 @@ def run_ssh_retrying(
     argv: Sequence[str],
     *,
     timeout: float,
-    attempts: int = 3,
     runner: Callable[..., Any] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run ssh or scp with bounded retries; OSError becomes returncode 255.
-
-    A timeout is not retried, so one hung peer costs one ``timeout``. Pass
-    ``runner`` to inject a fake. The default is read at call time, so a test
-    can patch ``subprocess.run``.
-    """
+    """Run a read-only SSH probe, retrying failed attempts within its timeout."""
 
     run = runner if runner is not None else subprocess.run
     argv = list(argv)
+    deadline = time.monotonic() + timeout
     result = subprocess.CompletedProcess(argv, 255, "", "")
-    for attempt in range(attempts):
+    for attempt in range(_SSH_PROBE_ATTEMPTS):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if attempt:
+            time.sleep(min(_SSH_PROBE_RETRY_DELAY, remaining))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
         try:
             result = run(
-                argv, capture_output=True, text=True, check=False, timeout=timeout
+                argv,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=remaining,
             )
         except subprocess.TimeoutExpired:
-            logger.debug("%s timed out after %ss", argv[:1], timeout)
-            return subprocess.CompletedProcess(
-                argv, 255, "", f"timed out after {timeout}s"
+            result = subprocess.CompletedProcess(
+                argv, 255, "", f"ssh timed out after {timeout:g} seconds"
             )
-        except (OSError, subprocess.SubprocessError) as exc:
+        except OSError as exc:
             result = subprocess.CompletedProcess(argv, 255, "", str(exc))
-        if result.returncode == 0:
-            return result
-        logger.debug(
-            "attempt %d/%d of %s exited %s: %s",
-            attempt + 1,
-            attempts,
-            argv[:1],
-            result.returncode,
-            str(result.stderr or "").strip()[:200],
-        )
-        if attempt < attempts - 1:
-            time.sleep(_RETRY_DELAY_SECONDS)
+        if result.returncode != 255:
+            break
     return result

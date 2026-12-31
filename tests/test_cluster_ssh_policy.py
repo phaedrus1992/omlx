@@ -79,30 +79,41 @@ def test_mlx_hard_coded_ssh_calls_are_wrapped_too():
     assert Config.run is run
 
 
-def test_run_ssh_retrying_recovers_from_one_dropped_mdns_round_trip(monkeypatch):
-    """A single dropped multicast round trip resolving a .local hostname
-    must not be mistaken for a permanently unreachable peer."""
+def test_run_ssh_retrying_stops_at_the_timeout_budget(monkeypatch):
+    from omlx.cluster import ssh_policy
 
-    monkeypatch.setattr("omlx.cluster.ssh_policy.time.sleep", lambda _seconds: None)
-    calls = []
+    now = 0.0
+    timeouts = []
+    sleeps = []
 
-    def fake_run(argv, **_kwargs):
-        calls.append(argv)
-        if len(calls) == 1:
+    def monotonic():
+        return now
+
+    def sleep(seconds):
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    def runner(argv, *, timeout, **_kwargs):
+        nonlocal now
+        timeouts.append(timeout)
+        if len(timeouts) == 1:
+            now += 1.0
             return subprocess.CompletedProcess(
-                argv, 255, "", "ssh: Could not resolve hostname"
+                argv, 255, "", "Could not resolve hostname"
             )
-        return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+        now += timeout
+        raise subprocess.TimeoutExpired(argv, timeout)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(ssh_policy.time, "monotonic", monotonic)
+    monkeypatch.setattr(ssh_policy.time, "sleep", sleep)
 
-    result = run_ssh_retrying(["ssh", "peer.local", "true"], timeout=30)
+    result = run_ssh_retrying(["ssh", "peer.local", "true"], timeout=2.0, runner=runner)
 
-    assert result.returncode == 0
-    assert result.stdout == "ok\n"
-    assert len(calls) == 2
-
-
+    assert timeouts == [2.0, 0.5]
+    assert sleeps == [0.5]
+    assert now == 2.0
+    assert result.returncode == 255
 def test_run_ssh_retrying_gives_up_after_exhausting_attempts(monkeypatch):
     monkeypatch.setattr("omlx.cluster.ssh_policy.time.sleep", lambda _seconds: None)
     calls = []
@@ -115,7 +126,7 @@ def test_run_ssh_retrying_gives_up_after_exhausting_attempts(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    result = run_ssh_retrying(["ssh", "peer.local", "true"], timeout=30, attempts=3)
+    result = run_ssh_retrying(["ssh", "peer.local", "true"], timeout=30)
 
     assert result.returncode == 255
     assert "Could not resolve hostname" in result.stderr
@@ -133,26 +144,9 @@ def test_run_ssh_retrying_folds_a_raised_exception_into_the_result(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    result = run_ssh_retrying(["ssh", "peer.local", "true"], timeout=30, attempts=2)
+    result = run_ssh_retrying(["ssh", "peer.local", "true"], timeout=30)
 
     assert result.returncode != 0
     assert "no such file" in result.stderr
 
 
-def test_run_ssh_retrying_does_not_retry_a_timeout(monkeypatch):
-    """A hung peer costs one timeout, not one timeout per attempt."""
-
-    monkeypatch.setattr("omlx.cluster.ssh_policy.time.sleep", lambda _seconds: None)
-    calls = []
-
-    def fake_run(argv, **_kwargs):
-        calls.append(argv)
-        raise subprocess.TimeoutExpired(argv, 5)
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    result = run_ssh_retrying(["ssh", "peer.local", "true"], timeout=5, attempts=3)
-
-    assert len(calls) == 1
-    assert result.returncode == 255
-    assert "timed out after 5" in result.stderr
