@@ -488,7 +488,7 @@ def test_a_slower_clock_does_not_hand_off_winning_speculation():
         _drive(c, 60, p_by_depth=[0.8, 0.5, 0.4], ms_by_depth=ms, seed=seed)
         exits = _drive(c, 200, p_by_depth=[0.8, 0.5, 0.4], ms_by_depth=slow, seed=seed + 1)
         parked += any(exits)
-    assert parked <= 5
+    assert parked == 0
 
 
 def test_winning_speculation_never_exits():
