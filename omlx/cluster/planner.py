@@ -252,6 +252,8 @@ class ModelLayout:
             "kv_replicated_across_tp": self.kv_replicated_across_tp,
         }
         # Omitted when unrestricted so existing plan hashes stay the same.
+        if self.unsupported_reason:
+            payload["unsupported_reason"] = self.unsupported_reason
         if self.pipeline_stage_starts:
             payload["pipeline_stage_starts"] = list(self.pipeline_stage_starts)
         if self.kv_growth_slot_layers:
@@ -295,6 +297,7 @@ class ModelLayout:
                 fixed_weight_bytes=int(payload["fixed_weight_bytes"]),
                 layer_weight_bytes=tuple(layers),
                 tensor_count=int(payload.get("tensor_count", 0)),
+                unsupported_reason=str(payload.get("unsupported_reason", "")),
                 activation_bytes_per_token=int(
                     payload.get("activation_bytes_per_token", 0)
                 ),

@@ -4,6 +4,7 @@
 import json
 import struct
 import sys
+from dataclasses import replace
 
 import pytest
 
@@ -293,6 +294,15 @@ def test_a_layout_survives_the_trip_between_nodes(tmp_path):
     layout = complete_model_layout(root)
 
     assert ModelLayout.from_dict(json.loads(json.dumps(layout.to_dict()))) == layout
+
+
+def test_the_reason_a_model_cannot_split_survives_the_trip_between_nodes(tmp_path):
+    root = _model(tmp_path / "m", present_layers=range(8), declared_layers=8)
+    layout = replace(complete_model_layout(root), unsupported_reason="convert it")
+
+    carried = ModelLayout.from_dict(json.loads(json.dumps(layout.to_dict())))
+
+    assert carried.unsupported_reason == "convert it"
 
 
 def test_the_plan_is_the_same_whichever_node_measured_the_model(tmp_path):
