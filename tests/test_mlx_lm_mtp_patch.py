@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 import pytest
 from mlx.utils import tree_flatten
 from omlx.cache.type_registry import CacheTypeRegistry
@@ -8329,6 +8330,18 @@ def test_coarse_draft_head_supports_dense_bf16_lm_head_and_greedy():
     picked = mx.take_along_axis(exact, ids, axis=-1)
     assert mx.allclose(lp, picked - mx.logsumexp(picked), atol=1e-3).item()
     assert head.greedy_token(h).item() == mx.argmax(exact).item()
+
+
+def test_bitplane_words_hold_every_code_at_its_kernel_position():
+    from omlx.patches.mlx_lm_mtp import bitplane_head
+
+    mx.random.seed(14)
+    codes = mx.random.randint(0, 2, (16, bitplane_head.WIDTH), dtype=mx.uint32)
+    words = np.array(bitplane_head._pack(codes))
+    i = np.arange(bitplane_head.WIDTH)
+    block, lane, step = i >> 8, (i >> 3) & 31, i & 7
+    bits = (words[:, block * 8 + step] >> lane) & 1
+    np.testing.assert_array_equal(bits, np.array(codes))
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
