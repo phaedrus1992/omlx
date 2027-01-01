@@ -122,7 +122,10 @@ _PROVEN = False
 # four rows on the gate+up launch runs out of ALU headroom and the separate
 # routing launch is as fast or faster (M5 Ultra, oQ5e shapes). A 24-core M1 Max
 # has no such headroom at any row count.
-_TOPK_FOLD_MAX_ROWS = 0 if get_apple_gpu_generation() == 13 else 3
+_IS_M1 = get_apple_gpu_generation() == 13
+_TOPK_FOLD_MAX_ROWS = 0 if _IS_M1 else 3
+# An M1 converts integers to float slowly (0.85x per launch without it).
+_HALF_CODES = _IS_M1
 WINDOW_MAX_ROWS = 64
 _ROUTER_MAX_ROWS = 32
 _WINDOW_DISABLED = False
@@ -670,7 +673,8 @@ def _format_header(namespace: str, fmt: _Format) -> str:
     if fmt.mode == "dense_split8":
         return f"namespace {namespace} {{\n{_DENSE_SPLIT8_ROWS}\n}}  // namespace {namespace}\n"
     header = (
-        _QMV_HEADER.replace("__BITS__", str(fmt.bits))
+        ("#define HALF_CODES 1\n" if _HALF_CODES else "")
+        + _QMV_HEADER.replace("__BITS__", str(fmt.bits))
         .replace("__GS__", str(fmt.group_size))
         .replace("__FAST__", "1" if fmt.fast else "0")
     )
