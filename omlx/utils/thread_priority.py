@@ -8,19 +8,19 @@ import sys
 
 logger = logging.getLogger(__name__)
 
-_QOS_CLASS_USER_INTERACTIVE = 0x21
+_QOS_CLASS_USER_INITIATED = 0x19
 
 
 def prioritize_gpu_thread() -> None:
-    """Give the calling thread the user-interactive QoS class on macOS.
+    """Give the calling thread the user-initiated QoS class on macOS.
 
-    A thread at the default class waits behind compilers and backups on a busy
-    Mac, and the GPU has no work while it waits.
+    The class is above compilers and backups, which can keep the thread waiting
+    while the GPU has no work, and below the threads that draw the UI.
     """
     if sys.platform != "darwin":
         return
     error = ctypes.CDLL(None).pthread_set_qos_class_self_np(
-        _QOS_CLASS_USER_INTERACTIVE, 0
+        _QOS_CLASS_USER_INITIATED, 0
     )
     if error:
         logger.warning(
