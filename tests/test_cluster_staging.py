@@ -1218,6 +1218,7 @@ def test_free_disk_bytes_quotes_the_remote_path(monkeypatch):
     tokens = list(lexer)
     assert tokens[:2] == [f"p={dangerous_path}", ";"]
     assert "rm" not in tokens
+    assert captured["cmd"][-1].endswith('df -k "$p" | tail -1')
 
 
 def test_remote_model_dir_expands_the_tilde_form_on_the_peer(monkeypatch):

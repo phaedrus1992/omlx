@@ -662,8 +662,8 @@ def _read(ssh_hostname: str, command: list[str]) -> str:
 
     A remote host is retried, because one dropped mDNS round trip for a
     ``.local`` name must not read as "this host has no addresses". A local
-    command fails the same way every time, so it runs once. A remote failure
-    is logged, so an unreachable host does not look like an empty host.
+    command fails the same way every time, so it runs once. A failure is
+    logged, so an unreachable host does not look like an empty host.
     """
 
     if ssh_hostname in _LOCAL_HOSTS:
@@ -671,7 +671,8 @@ def _read(ssh_hostname: str, command: list[str]) -> str:
             result = subprocess.run(
                 command, capture_output=True, text=True, check=False, timeout=30
             )
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning("cannot run %s: %s", command[0], exc)
             return ""
         return result.stdout
     result = run_ssh_retrying(

@@ -597,3 +597,8 @@ def test_read_gives_up_after_exhausting_retries(monkeypatch):
 
     assert output == ""
     assert len(calls) == 3
+
+
+def test_read_logs_a_local_command_that_cannot_run(caplog):
+    assert _read("localhost", ["/nonexistent/ifconfig", "-a"]) == ""
+    assert "cannot run /nonexistent/ifconfig" in caplog.text
