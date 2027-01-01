@@ -1211,11 +1211,13 @@ def test_free_disk_bytes_quotes_the_remote_path(monkeypatch):
     dangerous_path = "/models/a; rm -rf /"
     free_disk_bytes(dangerous_path, ssh_target="studio.local")
 
-    remote_command = captured["cmd"][-1]
-    # Tokenized as shell input, the dangerous path must parse back as a
-    # single argument to df — not as a separate `rm -rf /` command.
-    tokens = shlex.split(remote_command)
-    assert tokens == ["df", "-k", dangerous_path, "|", "tail", "-1"]
+    # Tokenized as shell input, the dangerous path must parse back as one
+    # word, not as a separate `rm -rf /` command.
+    lexer = shlex.shlex(captured["cmd"][-1], posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    tokens = list(lexer)
+    assert tokens[:2] == [f"p={dangerous_path}", ";"]
+    assert "rm" not in tokens
 
 
 def test_remote_model_dir_expands_the_tilde_form_on_the_peer(monkeypatch):
@@ -1319,13 +1321,12 @@ def test_free_disk_bytes_keeps_a_home_relative_path_expandable(monkeypatch):
     free_disk_bytes("~/models/a b; touch pwned", ssh_target="studio.local")
 
     remote_command = captured["cmd"][-1]
-    assert remote_command.startswith("df -k ~/")
-    assert shlex.split(remote_command[len("df -k ~/") :]) == [
-        "models/a b; touch pwned",
-        "|",
-        "tail",
-        "-1",
-    ]
+    assert remote_command.startswith('p="$HOME"/')
+    lexer = shlex.shlex(remote_command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    tokens = list(lexer)
+    assert tokens[:2] == ["p=$HOME/models/a b; touch pwned", ";"]
+    assert "touch" not in tokens
 
 
 def test_stage_remote_files_pushes_a_nested_auxiliary_shard(tmp_path, monkeypatch):

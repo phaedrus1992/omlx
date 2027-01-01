@@ -666,17 +666,24 @@ def _read(ssh_hostname: str, command: list[str]) -> str:
     is logged, so an unreachable host does not look like an empty host.
     """
 
-    argv = list(command)
-    local = ssh_hostname in _LOCAL_HOSTS
-    if not local:
-        argv = [
+    if ssh_hostname in _LOCAL_HOSTS:
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True, check=False, timeout=30
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return result.stdout
+    result = run_ssh_retrying(
+        [
             "ssh",
             *cluster_ssh_options(connect_timeout=10),
             ssh_hostname,
-            *argv,
-        ]
-    result = run_ssh_retrying(argv, timeout=30, attempts=1 if local else 3)
-    if result.returncode != 0 and not local:
+            *command,
+        ],
+        timeout=30,
+    )
+    if result.returncode != 0:
         logger.warning(
             "cannot read %s on %s (exit %s): %s",
             command[0],
