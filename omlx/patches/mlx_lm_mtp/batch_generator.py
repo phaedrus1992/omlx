@@ -2356,31 +2356,6 @@ def _head_chunks(head, rows: int):
             )
 
 
-def _three_bit_head(head, rows: int, width: int):
-    import mlx.core as mx
-    import mlx.nn as nn
-
-    parts = []
-    for weight in _head_chunks(head, rows):
-        part = mx.quantize(
-            weight, group_size=_COARSE_HEAD_GROUP, bits=_COARSE_HEAD_BITS
-        )
-        mx.eval(part)
-        parts.append(part)
-    coarse = nn.QuantizedLinear(
-        width,
-        rows,
-        bias=False,
-        group_size=_COARSE_HEAD_GROUP,
-        bits=_COARSE_HEAD_BITS,
-    )
-    coarse.weight, coarse.scales, coarse.biases = (
-        mx.concatenate([part[i] for part in parts], axis=0) for i in range(3)
-    )
-    mx.eval(coarse.parameters())
-    return coarse
-
-
 def _coarse_draft_head(model, *, greedy=False) -> _CoarseDraftHead | None:
     import mlx.core as mx
     import mlx.nn as nn
@@ -2423,7 +2398,24 @@ def _coarse_draft_head(model, *, greedy=False) -> _CoarseDraftHead | None:
         if bitplane_head.supported(rows, width):
             coarse = bitplane_head.BitplaneHead(_head_chunks(head, rows))
         else:
-            coarse = _three_bit_head(head, rows, width)
+            parts = []
+            for weight in _head_chunks(head, rows):
+                part = mx.quantize(
+                    weight, group_size=_COARSE_HEAD_GROUP, bits=_COARSE_HEAD_BITS
+                )
+                mx.eval(part)
+                parts.append(part)
+            coarse = nn.QuantizedLinear(
+                width,
+                rows,
+                bias=False,
+                group_size=_COARSE_HEAD_GROUP,
+                bits=_COARSE_HEAD_BITS,
+            )
+            coarse.weight, coarse.scales, coarse.biases = (
+                mx.concatenate([part[i] for part in parts], axis=0) for i in range(3)
+            )
+            mx.eval(coarse.parameters())
         w_view = _leading_row_view(head.weight) if is_dense else None
         cached = (coarse, w_view)
         _COARSE_HEADS[id(head)] = cached
