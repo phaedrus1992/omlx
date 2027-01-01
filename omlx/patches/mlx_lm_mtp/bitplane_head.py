@@ -131,16 +131,7 @@ def supported(rows: int, width: int) -> bool:
     )
 
 
-def _hadamard() -> mx.array:
-    matrix = mx.ones((1, 1))
-    while matrix.shape[0] < WIDTH:
-        top = mx.concatenate([matrix, matrix], axis=1)
-        matrix = mx.concatenate([top, mx.concatenate([matrix, -matrix], axis=1)])
-    return matrix
-
-
 def _pack(q: mx.array) -> mx.array:
-    """Words ``[rows, 64]`` of one plane of ``q`` in the kernel's element order."""
     by_lane = q.reshape(-1, 8, 32, 8).transpose(0, 1, 3, 2).reshape(-1, 64, 32)
     return (by_lane << mx.arange(32, dtype=mx.uint32)).sum(axis=-1)
 
@@ -150,16 +141,17 @@ class BitplaneHead:
 
     def __init__(self, chunks: Iterable[mx.array]):
         flip = mx.random.bernoulli(0.5, (WIDTH,), key=mx.random.key(0))
-        rotation = mx.where(flip, -1.0, 1.0)[:, None] * _hadamard()
+        signs = mx.where(flip, -1.0, 1.0)
         order = mx.arange(32, dtype=mx.uint32)
         self._signs = (flip.reshape(-1, 32).astype(mx.uint32) << order).sum(axis=-1)
         planes, scales, centers = [], [], []
         for chunk in chunks:
-            turned = chunk.astype(mx.float32) @ rotation
+            turned = mx.hadamard_transform(chunk.astype(mx.float32) * signs)
             square = turned.square().sum(axis=-1, keepdims=True)
             step = _ROW_STEP * mx.sqrt(square / WIDTH) + 1e-20
             q = mx.clip(mx.round(turned / step + 1.5), 0, 3)
-            # This scale makes the score of a row parallel to the hidden state exact.
+            # With this scale only the 4-bit hidden state rounds the score of a row
+            # that is parallel to it.
             scales.append(square / ((q - 1.5) * turned).sum(axis=-1, keepdims=True))
             centers.append(7.5 * (q.sum(axis=-1, keepdims=True) - 1.5 * WIDTH))
             q = q.astype(mx.uint32)

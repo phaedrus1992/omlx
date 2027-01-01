@@ -8357,8 +8357,10 @@ def test_bitplane_head_scores_the_quantized_dot_product(dtype):
     got = bitplane_head.BitplaneHead([weight[:40], weight[40:]])(h)
 
     flip = mx.random.bernoulli(0.5, (2048,), key=mx.random.key(0))
-    rotation = mx.where(flip, -1.0, 1.0)[:, None] * bitplane_head._hadamard()
-    rows, hidden = weight.astype(mx.float32) @ rotation, h.astype(mx.float32) @ rotation
+    signs = mx.where(flip, -1.0, 1.0)
+    rows, hidden = (
+        mx.hadamard_transform(a.astype(mx.float32) * signs) for a in (weight, h)
+    )
     row_rms = mx.sqrt(rows.square().mean(axis=-1, keepdims=True))
     hidden_rms = mx.sqrt(hidden.square().mean())
     q = mx.clip(mx.round(rows / (0.9957 * row_rms) + 1.5), 0, 3) - 1.5
