@@ -1352,6 +1352,8 @@ def _two_launch_fits(hc_fused, monkeypatch, module, rows):
         (6, True, "d"),
         (6, False, "s"),
         (8, True, "s"),
+        (4, False, "m1"),
+        (8, True, "m1"),
     ],
 )
 def test_two_launch_decode_keeps_three_launch_bits(
@@ -1362,7 +1364,7 @@ def test_two_launch_decode_keeps_three_launch_bits(
     monkeypatch.setattr(hc_fused, "_gpu_class", lambda: gpu_class)
     mx.random.seed(4017 + bits)
     module = _module(bits, use_combine)
-    for rows in (1, 2, 3, 5, 16):
+    for rows in (1, 2, 3, 4, 5, 16):
         assert _two_launch_fits(hc_fused, monkeypatch, module, rows)
         hyper = (mx.random.normal((1, rows, WIDTH)) * 2).astype(mx.bfloat16)
         branch = mx.random.normal((1, rows, HIDDEN)).astype(mx.bfloat16)
@@ -1410,6 +1412,7 @@ def test_two_launch_decode_keeps_bits_with_partial_blocks(
 def test_two_launch_decode_strip_boundary(monkeypatch):
     from mlx_vlm.models.qwen4_exp import hc_fused
 
+    monkeypatch.setattr(hc_fused, "_gpu_class", lambda: "d")
     mx.random.seed(4019)
     widest = _module(6, True, hidden=5376)
     assert _two_launch_fits(hc_fused, monkeypatch, widest, 3)
@@ -1439,27 +1442,34 @@ _U_EPILOGUE = """    float gate = 1.0f / (1.0f + metal::exp(-acc));
     v += simd_shuffle_down(v, 2);
     if (s == 0) mixed[(size_t)r * H + h] = T(v / float(HC));
 """
-_U2_EPILOGUE = """    float gate = 1.0f / (1.0f + metal::exp(-acc));
-    float v = gate * xnv;
-    v += simd_shuffle_down(v, 1);
-    v += simd_shuffle_down(v, 2);
-    if (s == 0) mixed[(size_t)r * H + h] = T(v / float(HC));
-    if (inj_thread) inj[(size_t)r * HC + int(t)] = injv;
+_U2_EPILOGUE = """        float gate = 1.0f / (1.0f + metal::exp(-acc));
+        float v = gate * xnv[m];
+        v += simd_shuffle_down(v, 1);
+        v += simd_shuffle_down(v, 2);
+        if (s == 0) mixed[(size_t)(row0 + m) * H + h] = T(v / float(HC));
+        if (inj_thread) inj[(size_t)(row0 + m) * HC + int(t)] = injv[m];
 """
-_U2_ACT_COMBINE = """        v = v / float(HC);
-        acts[i] = T(v / (1.0f + metal::exp(-v)));
+_U2_ACT_COMBINE = """            v = v / float(HC);
+            acts[m * R + i] = T(v / (1.0f + metal::exp(-v)));
 """
-_U2_INJ_COMBINE = """        v = v / float(HC);
-        injv = T(2.0f / (1.0f + metal::exp(-v)));
+_U2_INJ_COMBINE = """            v = v / float(HC);
+            injv[m] = T(2.0f / (1.0f + metal::exp(-v)));
 """
 _N_INV = "    const float inv = metal::rsqrt(tot / float(H) + eps[0]);\n"
-_NDN_INV = "    const float inv = metal::rsqrt(tot / float(H) + e);\n"
+_NDN_INV = "        const float inv = metal::rsqrt(tot / float(H) + e);\n"
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize(
     "bits,rows,group_size,gpu_class",
-    [(4, 1, 32, "d"), (5, 3, 64, "d"), (6, 16, 64, "s"), (8, 3, 32, "s")],
+    [
+        (4, 1, 32, "d"),
+        (5, 3, 64, "d"),
+        (6, 16, 64, "s"),
+        (8, 3, 32, "s"),
+        (8, 2, 64, "m1"),
+        (4, 3, 32, "m1"),
+    ],
 )
 def test_two_launch_decode_keeps_three_launch_fp32_sums(
     bits, rows, group_size, gpu_class, monkeypatch
@@ -1482,7 +1492,7 @@ def test_two_launch_decode_keeps_three_launch_fp32_sums(
     _, normed, parts = hc_fused._kernel_norm_down(
         module, flat, None, rows, HC, HIDDEN, LOWRANK, mx.bfloat16, down, inject
     )
-    rps = hc_fused._down_rps(rows)
+    rps, shared = hc_fused._down_rps(rows), hc_fused._down_shared_rows(rows)
     new_tots = mx.fast.metal_kernel(
         name="test_hc_norm_down_sums",
         input_names=["x", "w", "eps", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
@@ -1491,7 +1501,7 @@ def test_two_launch_decode_keeps_three_launch_fp32_sums(
         source=_probe(
             hc_fused._NDN_SOURCE,
             _NDN_INV,
-            _NDN_INV + "    if (t == 0 && g == 0) tots[(size_t)row * HC + s] = tot;\n",
+            _NDN_INV + "        if (t == 0 && g == 0) tots[(size_t)(row0 + m) * HC + s] = tot;\n",
         ),
     )(
         inputs=[*norm_inputs, down.weight, down.scales, down.biases, inject.weight, inject.scales, inject.biases],
@@ -1507,8 +1517,9 @@ def test_two_launch_decode_keeps_three_launch_fp32_sums(
             ("HC", HC),
             ("INJ", 1),
             ("RPS", rps),
+            ("M", shared),
         ],
-        grid=(256, HC * hc_fused._down_row_groups(LOWRANK, True, rps), rows),
+        grid=(256, HC * hc_fused._down_row_groups(LOWRANK, True, rps), rows // shared),
         threadgroup=(256, 1, 1),
         output_shapes=[(rows, WIDTH), (rows, HC, LOWRANK + HC), (rows, HC)],
         output_dtypes=[mx.bfloat16, mx.float32, mx.float32],
@@ -1618,16 +1629,21 @@ def test_two_launch_decode_keeps_three_launch_fp32_sums(
     )[0]
     chunks = hc_fused._up_chunks(bits, LOWRANK)
     threads = chunks * (hc_fused._V2_UP_THREADS // chunks)
-    outputs = hc_fused._up_outputs(rows)
+    outputs, shared = hc_fused._up_outputs(rows), hc_fused._up_shared_rows(rows)
     up2_probe = _probe(
         _probe(
-            _probe(hc_fused._U2_SOURCE, _U2_EPILOGUE, store_acc),
+            _probe(
+                hc_fused._U2_SOURCE,
+                _U2_EPILOGUE,
+                "        mixed[(size_t)(row0 + m) * K + n] = acc;\n",
+            ),
             _U2_ACT_COMBINE,
-            "        if (threadgroup_position_in_grid.y == 0) sums[(size_t)r * PR + i] = v;\n"
+            "            if (threadgroup_position_in_grid.y == 0)"
+            " sums[(size_t)(row0 + m) * PR + i] = v;\n"
             + _U2_ACT_COMBINE,
         ),
         _U2_INJ_COMBINE,
-        "        sums[(size_t)r * PR + i] = v;\n" + _U2_INJ_COMBINE,
+        "            sums[(size_t)(row0 + m) * PR + i] = v;\n" + _U2_INJ_COMBINE,
     )
     new_accs, _, new_sums = mx.fast.metal_kernel(
         name="test_hc_up2_sums",
@@ -1637,8 +1653,8 @@ def test_two_launch_decode_keeps_three_launch_fp32_sums(
         source=up2_probe,
     )(
         inputs=[normed, parts, up.weight, up.scales, up.biases],
-        template=[*up_template, ("INJ", 1), ("NO", outputs), ("TGS", threads)],
-        grid=(threads, WIDTH // outputs, rows),
+        template=[*up_template, ("INJ", 1), ("NO", outputs), ("TGS", threads), ("M", shared)],
+        grid=(threads, WIDTH // outputs, rows // shared),
         threadgroup=(threads, 1, 1),
         output_shapes=[(rows, WIDTH), (rows, HC), (rows, LOWRANK + HC)],
         output_dtypes=[mx.float32, mx.bfloat16, mx.float32],

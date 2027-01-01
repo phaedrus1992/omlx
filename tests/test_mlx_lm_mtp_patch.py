@@ -8330,6 +8330,59 @@ def test_coarse_draft_head_supports_dense_bf16_lm_head_and_greedy():
     assert head.greedy_token(h).item() == mx.argmax(exact).item()
 
 
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_bitplane_head_scores_the_quantized_dot_product(dtype):
+    """The plane kernels give the dot product of the rotated, quantized vectors."""
+    from omlx.patches.mlx_lm_mtp import bitplane_head
+
+    mx.random.seed(13)
+    weight = (mx.random.normal((64, 2048)) * 0.02).astype(dtype)
+    h = (mx.random.normal((1, 2048)) * 3).astype(dtype)
+    h[0, 5] = 90.0
+    got = bitplane_head.BitplaneHead([weight[:40], weight[40:]])(h)
+
+    flip = mx.random.bernoulli(0.5, (2048,), key=mx.random.key(0))
+    rotation = mx.where(flip, -1.0, 1.0)[:, None] * bitplane_head._hadamard()
+    rows, hidden = weight.astype(mx.float32) @ rotation, h.astype(mx.float32) @ rotation
+    row_rms = mx.sqrt(rows.square().mean(axis=-1, keepdims=True))
+    hidden_rms = mx.sqrt(hidden.square().mean())
+    q = mx.clip(mx.round(rows / (0.9957 * row_rms) + 1.5), 0, 3) - 1.5
+    u = mx.clip(mx.round(hidden / (0.3352 * hidden_rms) + 7.5), 0, 15) - 7.5
+    scale = rows.square().sum(axis=-1) / (q * rows).sum(axis=-1)
+    want = (u @ q.T) * (scale / scale.max())
+    assert mx.allclose(got, want, rtol=0, atol=1e-2 * mx.abs(want).max().item()).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_coarse_draft_head_scores_2048_wide_heads_with_bit_planes(monkeypatch):
+    from omlx.patches.mlx_lm_mtp import bitplane_head
+
+    class Language(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.args = SimpleNamespace(tie_word_embeddings=False)
+            self.mtp = nn.Module()
+            self.lm_head = nn.QuantizedLinear(2048, 1 << 16, bias=False, bits=4)
+
+        def mtp_forward(self):
+            pass
+
+    Language.mtp_forward._omlx_lm_head_logits = True
+    monkeypatch.setattr(bitplane_head, "get_apple_gpu_generation", lambda: 13)
+    mx.random.seed(14)
+    lang = Language()
+    head = bg._coarse_draft_head(lang)
+    assert isinstance(head.coarse, bitplane_head.BitplaneHead)
+    for _ in range(8):
+        h = mx.random.normal((1, 1, 2048)).astype(mx.float16)
+        ids, lp = head.candidates(h)
+        exact = lang.lm_head(h[:, -1, :]).astype(mx.float32)
+        picked = mx.take_along_axis(exact, ids, axis=-1)
+        assert mx.allclose(lp, picked - mx.logsumexp(picked), atol=1e-2).item()
+        assert head.greedy_token(h).item() == mx.argmax(exact).item()
+
+
 def test_dense_rescore_falls_back_on_cpu(monkeypatch):
     mx.random.seed(12)
     head = nn.Linear(256, 1 << 16, bias=False)

@@ -86,6 +86,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ..utils.hardware import get_apple_gpu_generation
 from . import live_rows
 from .module_cache import cached_per_module
 from .moe_verify_gather import _GROUP_SIZES, qmv_fast_layout
@@ -119,8 +120,9 @@ _PROVEN = False
 # Every gate+up simdgroup recomputes its row's selection, so the folded
 # routing's ALU grows with the rows while the launch it saves does not: from
 # four rows on the gate+up launch runs out of ALU headroom and the separate
-# routing launch is as fast or faster (M5 Ultra, oQ5e shapes).
-_TOPK_FOLD_MAX_ROWS = 3
+# routing launch is as fast or faster (M5 Ultra, oQ5e shapes). A 24-core M1 Max
+# has no such headroom at any row count.
+_TOPK_FOLD_MAX_ROWS = 0 if get_apple_gpu_generation() == 13 else 3
 WINDOW_MAX_ROWS = 64
 _ROUTER_MAX_ROWS = 32
 _WINDOW_DISABLED = False

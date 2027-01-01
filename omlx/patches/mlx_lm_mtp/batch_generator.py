@@ -32,6 +32,7 @@ from omlx.prefill_progress import get_prefill_tracker
 from omlx.utils.sampling import fused_topk_logprobs, top_k_indices_wide
 
 from .. import live_rows
+from . import bitplane_head
 from . import cache_rollback as _rollback_mod
 from . import context_copy as _context_copy
 from . import prompt_priming as _prompt_priming
@@ -2037,7 +2038,8 @@ def _sample_draft_sparse(sampler, logits, top_k: int):
 # Draft chains score each step's whole vocabulary with a 3-bit copy of the
 # lm_head and rescore only its best candidates with the real weights. On
 # code, the coarse top-64 holds 99.8% of the exact top-20 (Flash-Next: 91% at
-# 2 bits), and a step reads about 30-60% fewer bytes.
+# 2 bits), and a step reads about 30-60% fewer bytes. ``bitplane_head`` scores
+# a 2-bit copy instead where it is faster.
 _COARSE_HEAD_BITS = 3
 _COARSE_HEAD_GROUP = 128
 _COARSE_CANDIDATES = 64
@@ -2337,6 +2339,48 @@ def _quantize_mtp_fc(mtp) -> None:
     mx.eval(mtp.fc.parameters())
 
 
+def _head_chunks(head, rows: int):
+    """The lm_head weights as dense blocks of rows."""
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    for start in range(0, rows, 16384):
+        end = min(rows, start + 16384)
+        if type(head) is nn.Linear:
+            yield head.weight[start:end]
+        else:
+            yield mx.dequantize(
+                *_head_rows(head, mx.arange(start, end)),
+                group_size=head.group_size,
+                bits=head.bits,
+            )
+
+
+def _three_bit_head(head, rows: int, width: int):
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    parts = []
+    for weight in _head_chunks(head, rows):
+        part = mx.quantize(
+            weight, group_size=_COARSE_HEAD_GROUP, bits=_COARSE_HEAD_BITS
+        )
+        mx.eval(part)
+        parts.append(part)
+    coarse = nn.QuantizedLinear(
+        width,
+        rows,
+        bias=False,
+        group_size=_COARSE_HEAD_GROUP,
+        bits=_COARSE_HEAD_BITS,
+    )
+    coarse.weight, coarse.scales, coarse.biases = (
+        mx.concatenate([part[i] for part in parts], axis=0) for i in range(3)
+    )
+    mx.eval(coarse.parameters())
+    return coarse
+
+
 def _coarse_draft_head(model, *, greedy=False) -> _CoarseDraftHead | None:
     import mlx.core as mx
     import mlx.nn as nn
@@ -2376,33 +2420,10 @@ def _coarse_draft_head(model, *, greedy=False) -> _CoarseDraftHead | None:
             return None
         _quantize_mtp_fc(mtp)
         rows = _head_vocab(head)
-        parts = []
-        for start in range(0, rows, 16384):
-            end = min(rows, start + 16384)
-            if is_dense:
-                weight = head.weight[start:end]
-            else:
-                weight = mx.dequantize(
-                    *_head_rows(head, mx.arange(start, end)),
-                    group_size=head.group_size,
-                    bits=head.bits,
-                )
-            part = mx.quantize(
-                weight, group_size=_COARSE_HEAD_GROUP, bits=_COARSE_HEAD_BITS
-            )
-            mx.eval(part)
-            parts.append(part)
-        coarse = nn.QuantizedLinear(
-            width,
-            rows,
-            bias=False,
-            group_size=_COARSE_HEAD_GROUP,
-            bits=_COARSE_HEAD_BITS,
-        )
-        coarse.weight, coarse.scales, coarse.biases = (
-            mx.concatenate([part[i] for part in parts], axis=0) for i in range(3)
-        )
-        mx.eval(coarse.parameters())
+        if bitplane_head.supported(rows, width):
+            coarse = bitplane_head.BitplaneHead(_head_chunks(head, rows))
+        else:
+            coarse = _three_bit_head(head, rows, width)
         w_view = _leading_row_view(head.weight) if is_dense else None
         cached = (coarse, w_view)
         _COARSE_HEADS[id(head)] = cached
