@@ -1343,6 +1343,11 @@ def _two_launch_fits(hc_fused, monkeypatch, module, rows):
     )
 
 
+def _use_gpu(monkeypatch, hc_fused, gpu_class):
+    monkeypatch.setattr(hc_fused, "_is_m1", lambda: gpu_class == "m1")
+    monkeypatch.setattr(hc_fused, "_gpu_class", lambda: gpu_class)
+
+
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize(
     "bits,use_combine,gpu_class",
@@ -1361,7 +1366,7 @@ def test_two_launch_decode_keeps_three_launch_bits(
 ):
     from mlx_vlm.models.qwen4_exp import hc_fused
 
-    monkeypatch.setattr(hc_fused, "_gpu_class", lambda: gpu_class)
+    _use_gpu(monkeypatch, hc_fused, gpu_class)
     mx.random.seed(4017 + bits)
     module = _module(bits, use_combine)
     for rows in (1, 2, 3, 4, 5, 16):
@@ -1392,7 +1397,7 @@ def test_two_launch_decode_keeps_bits_with_partial_blocks(
 ):
     from mlx_vlm.models.qwen4_exp import hc_fused
 
-    monkeypatch.setattr(hc_fused, "_gpu_class", lambda: gpu_class)
+    _use_gpu(monkeypatch, hc_fused, gpu_class)
     mx.random.seed(4018 + hidden + bits)
     module = _module(bits, True, hidden=hidden)
     for rows in (1, 3, 16):
@@ -1412,7 +1417,7 @@ def test_two_launch_decode_keeps_bits_with_partial_blocks(
 def test_two_launch_decode_strip_boundary(monkeypatch):
     from mlx_vlm.models.qwen4_exp import hc_fused
 
-    monkeypatch.setattr(hc_fused, "_gpu_class", lambda: "d")
+    _use_gpu(monkeypatch, hc_fused, "d")
     mx.random.seed(4019)
     widest = _module(6, True, hidden=5376)
     assert _two_launch_fits(hc_fused, monkeypatch, widest, 3)
@@ -1481,7 +1486,7 @@ def test_two_launch_decode_keeps_three_launch_fp32_sums(
     from mlx_vlm.models.qwen4_exp import hc_fused
 
     monkeypatch.setattr(hc_fused, "_V2_MAX_ROWS", hc_fused.MAX_ROWS)
-    monkeypatch.setattr(hc_fused, "_gpu_class", lambda: gpu_class)
+    _use_gpu(monkeypatch, hc_fused, gpu_class)
     mx.random.seed(4020 + 10 * bits + rows + group_size)
     module = _module(bits, True, group_size=group_size)
     down, up = module.input_mix_weight_down, module.input_mix_weight_up

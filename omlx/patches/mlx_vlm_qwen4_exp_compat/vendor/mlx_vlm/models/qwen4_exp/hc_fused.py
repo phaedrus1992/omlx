@@ -1018,18 +1018,21 @@ def _pack_factor(bits: int) -> int:
 # and 4 from four. Up rows per threadgroup: 32; on the M5 Max 128 from two rows, a
 # quarter of the threadgroups, each combining the slice sums once for four times
 # the rows. From 7 rows on, the per-row threadgroups re-read the weights more
-# often than the three-launch kernels, which are then as fast or faster. On a
-# 24-core M1 Max two verify rows that share a threadgroup, and so one pass over
-# the weights, are fastest; a third row pays only in the up launch.
+# often than the three-launch kernels, which are then as fast or faster. A
+# 24-core M1 Max is fastest with 2 down rows per simdgroup at every row count, and
+# with two verify rows that share a threadgroup, and so one pass over the weights;
+# a third row pays only in the up launch.
 _V2_MAX_ROWS = 6
 _V2_UP_THREADS = 320
 _TG_MEMORY_BYTES = 32768
 
 
+def _is_m1() -> bool:
+    return get_apple_gpu_generation() == 13
+
+
 @functools.lru_cache(maxsize=None)
 def _gpu_class() -> str:
-    if get_apple_gpu_generation() == 13:
-        return "m1"
     try:
         return str(mx.device_info().get("architecture", ""))[-1:]
     except Exception:
@@ -1041,7 +1044,7 @@ def _up_chunks(bits: int, lowrank: int) -> int:
 
 
 def _down_rps(rows: int) -> int:
-    if _gpu_class() == "m1":
+    if _is_m1():
         return 2
     if _gpu_class() == "s":
         return 1 if rows == 1 else (2 if rows < 4 else 4)
@@ -1049,20 +1052,20 @@ def _down_rps(rows: int) -> int:
 
 
 def _up_outputs(rows: int) -> int:
-    if _gpu_class() == "m1":
+    if _is_m1():
         return {1: 128, 3: 32}.get(rows, 64)
     return 128 if rows > 1 and _gpu_class() == "s" else 32
 
 
 def _down_shared_rows(rows: int) -> int:
     """Verify rows per norm/down threadgroup. A live window stops at whole threadgroups."""
-    shared = _gpu_class() == "m1" and rows % 2 == 0 and not live_rows.active(rows)
+    shared = _is_m1() and rows % 2 == 0 and not live_rows.active(rows)
     return 2 if shared else 1
 
 
 def _up_shared_rows(rows: int) -> int:
     """Verify rows per up/mix threadgroup."""
-    if rows == 3 and _gpu_class() == "m1" and not live_rows.active(rows):
+    if rows == 3 and _is_m1() and not live_rows.active(rows):
         return 3
     return _down_shared_rows(rows)
 
