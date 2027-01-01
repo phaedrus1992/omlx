@@ -351,6 +351,28 @@ def test_fast_down_and_top8_are_bit_identical(dtype, top_k, bits):
     assert not routed._DISABLED
 
 
+@pytest.fixture
+def _other_weight_codes(monkeypatch):
+    """Compile the kernels with the weight decoder this GPU does not use."""
+    kernels = [f for f in vars(routed).values() if hasattr(f, "cache_clear")]
+    monkeypatch.setattr(routed, "_HALF_CODES", not routed._HALF_CODES)
+    for kernel in kernels:
+        kernel.cache_clear()
+    yield
+    for kernel in kernels:
+        kernel.cache_clear()
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_both_weight_decoders_are_bit_identical(_other_weight_codes, bits):
+    block = _block(1024, 512, bits=bits, top_k=8, dtype=mx.float16)
+    for step in range(4):
+        x = (mx.random.normal((1, 1, 1024)) * (0.5 + step)).astype(mx.float16)
+        ref, out = _pair(block, x)
+        assert _same_bits(ref, out)
+    assert routed._PROVEN and not routed._DISABLED
+
+
 @pytest.mark.parametrize(
     "quantized_shared,dtype", [(True, mx.float16), (False, mx.bfloat16)]
 )
