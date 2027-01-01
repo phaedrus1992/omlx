@@ -674,16 +674,16 @@ def _read(ssh_hostname: str, command: list[str]) -> str:
         except (OSError, subprocess.SubprocessError) as exc:
             logger.warning("cannot run %s: %s", command[0], exc)
             return ""
-        return result.stdout
-    result = run_ssh_retrying(
-        [
-            "ssh",
-            *cluster_ssh_options(connect_timeout=10),
-            ssh_hostname,
-            *command,
-        ],
-        timeout=30,
-    )
+    else:
+        result = run_ssh_retrying(
+            [
+                "ssh",
+                *cluster_ssh_options(connect_timeout=10),
+                ssh_hostname,
+                *command,
+            ],
+            timeout=30,
+        )
     if result.returncode != 0:
         logger.warning(
             "cannot read %s on %s (exit %s): %s",
