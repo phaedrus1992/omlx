@@ -14,6 +14,8 @@ import pytest
 
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches.mlx_lm_mtp import prompt_priming
+from tests.test_mistral_large5 import _run_rounds
+from tests.test_mlx_vlm_qwen4_exp_compat import _tiny_config
 
 
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
@@ -347,3 +349,27 @@ def test_mtp_prefix_snapshot_detaches_quantized_qsa_rows(bits):
     )
     assert snapshot.offset == length
     assert mx.array_equal(snapshot.state[0][0], snap_k0).item()
+
+
+@pytest.mark.parametrize(
+    ("rounds", "kept_turns"), [([[0], [0], [0]], 2), ([[0], [0], [1], [0]], 1)]
+)
+def test_scheduler_hands_a_finished_qsa_turn_to_the_next_turn(
+    tmp_path, rounds, kept_turns
+):
+    config = _tiny_config("qwen_sparse_attention")
+    config.text_config.vocab_size = config.vocab_size = 128
+    config.text_config.max_position_embeddings = 2048
+    config.image_token_id, config.video_token_id = 120, 121
+    config.vision_start_token_id, config.vision_end_token_id = 118, 119
+    mx.random.seed(7)
+    model = importlib.import_module("mlx_vlm.models.qwen4_exp").Model(config)
+    mx.eval(model.parameters())
+
+    from_blocks, block_rebuilds = _run_rounds(
+        model, str(tmp_path / "blocks"), rounds, keep=False
+    )
+    kept, kept_rebuilds = _run_rounds(model, str(tmp_path / "kept"), rounds, keep=True)
+
+    assert kept == from_blocks
+    assert len(block_rebuilds) - len(kept_rebuilds) == kept_turns

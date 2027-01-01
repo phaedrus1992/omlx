@@ -14,6 +14,8 @@ Note: Uses pytest-asyncio for async tests.
 
 import asyncio
 import concurrent.futures
+import ctypes
+import sys
 import threading
 import time
 import weakref
@@ -1631,6 +1633,22 @@ class TestGlobalMLXExecutor:
             finally:
                 engine1.close()
                 engine2.close()
+
+    @pytest.mark.skipif(sys.platform != "darwin", reason="QoS classes are macOS only")
+    def test_engine_thread_runs_at_user_interactive_qos(
+        self, mock_model, mock_tokenizer
+    ):
+        """The thread that feeds the GPU must outrank default-priority CPU work."""
+        qos_class_self = ctypes.CDLL(None).qos_class_self
+        with patch("omlx.engine_core.get_registry") as mock_registry:
+            mock_registry.return_value.acquire.return_value = True
+            engine = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
+
+            try:
+                qos = engine._mlx_executor.submit(qos_class_self).result(timeout=30)
+                assert qos == 0x21
+            finally:
+                engine.close()
 
     @pytest.mark.skipif(
         not quant_fast.has_symbol("share_command_queue"),
