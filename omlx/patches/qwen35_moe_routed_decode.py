@@ -32,8 +32,9 @@ Its softmax and top-k run inside the gate+up launch where the shapes allow
 stores the row's selection and scores for the down launch, and every
 simdgroup of an expert block recomputes the selection it serves from the
 router logits with ``softmax_topk_row``'s arithmetic, so the block is three
-dependent launches instead of four. Other shapes run the softmax and top-k
-as their own launch (``qwen35_moe_router.softmax_topk_row``).
+dependent launches instead of four. Other shapes, and every shape on an M1
+(``_TOPK_FOLD_MAX_ROWS``), run the softmax and top-k as their own launch
+(``qwen35_moe_router.softmax_topk_row``).
 
 The result is bit-identical to the composed path. The quantized dot products
 reuse the MLX 0.32.4 transcription in ``moe_verify_gather`` (3, 4, 5, 6

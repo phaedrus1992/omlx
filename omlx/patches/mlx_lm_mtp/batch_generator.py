@@ -2340,8 +2340,6 @@ def _quantize_mtp_fc(mtp) -> None:
 
 
 def _head_chunks(head, rows: int):
-    """The lm_head weights as dense blocks of rows."""
-    import mlx.core as mx
     import mlx.nn as nn
 
     for start in range(0, rows, 16384):

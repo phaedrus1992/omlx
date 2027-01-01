@@ -283,7 +283,7 @@ _NDN_SOURCE_TEMPLATE = r"""
     constexpr int ROWS_TG = 8 * RPS;
     constexpr int NDG = R / ROWS_TG;
     static_assert(HC == 4 && K == 4 * H && R % ROWS_TG == 0, "down K slice ks is stream ks");
-    static_assert(PER <= NDG + INJ, "one stored strip per threadgroup");
+    static_assert(PER <= NDG + INJ, "one stored strip per verify row");
     threadgroup T xs[M * H];
     threadgroup float npart[M * 8];
     float v[M][PER];
@@ -1021,7 +1021,8 @@ def _pack_factor(bits: int) -> int:
 # often than the three-launch kernels, which are then as fast or faster. A
 # 24-core M1 Max is fastest with 2 down rows per simdgroup at every row count, and
 # with two verify rows that share a threadgroup, and so one pass over the weights;
-# a third row pays only in the up launch.
+# a third row pays only in the up launch. Up rows per threadgroup there: 128 for
+# one verify row, 32 for three, 64 otherwise.
 _V2_MAX_ROWS = 6
 _V2_UP_THREADS = 320
 _TG_MEMORY_BYTES = 32768
@@ -1058,13 +1059,12 @@ def _up_outputs(rows: int) -> int:
 
 
 def _down_shared_rows(rows: int) -> int:
-    """Verify rows per norm/down threadgroup. A live window stops at whole threadgroups."""
+    # A live window stops at whole threadgroups, so its rows do not share one.
     shared = _is_m1() and rows % 2 == 0 and not live_rows.active(rows)
     return 2 if shared else 1
 
 
 def _up_shared_rows(rows: int) -> int:
-    """Verify rows per up/mix threadgroup."""
     if rows == 3 and _is_m1() and not live_rows.active(rows):
         return 3
     return _down_shared_rows(rows)
@@ -1076,8 +1076,8 @@ def _down_row_groups(lowrank: int, inject: bool, rps: int) -> int:
 
 def _decode_v2(rows: int, hc: int, hidden: int, lowrank: int, up_bits: int, inject: bool) -> bool:
     """Whether the two-launch decode kernels apply: four streams, one stored
-    256-element strip per norm/down threadgroup, and each kernel's threadgroup
-    arrays within threadgroup memory."""
+    256-element strip per verify row of a norm/down threadgroup, and each kernel's
+    threadgroup arrays within threadgroup memory."""
     rps = _down_rps(rows)
     chunks = _up_chunks(up_bits, lowrank)
     return (
