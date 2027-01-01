@@ -1635,10 +1635,10 @@ class TestGlobalMLXExecutor:
                 engine2.close()
 
     @pytest.mark.skipif(sys.platform != "darwin", reason="QoS classes are macOS only")
-    def test_engine_thread_runs_at_user_interactive_qos(
+    def test_engine_thread_outranks_default_work_but_not_the_ui(
         self, mock_model, mock_tokenizer
     ):
-        """The thread that feeds the GPU must outrank default-priority CPU work."""
+        """The thread that feeds the GPU runs at user-initiated QoS."""
         qos_class_self = ctypes.CDLL(None).qos_class_self
         with patch("omlx.engine_core.get_registry") as mock_registry:
             mock_registry.return_value.acquire.return_value = True
@@ -1646,7 +1646,7 @@ class TestGlobalMLXExecutor:
 
             try:
                 qos = engine._mlx_executor.submit(qos_class_self).result(timeout=30)
-                assert qos == 0x21
+                assert qos == 0x19
             finally:
                 engine.close()
 
