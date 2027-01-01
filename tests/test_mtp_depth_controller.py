@@ -464,8 +464,17 @@ def test_confirmed_losing_speculation_still_exits():
     c = _stale_dip_at_depth_zero()
     ms = {0: 13.3, 1: 18.2, 2: 24.0, 3: 28.0}
     exits = _drive(c, 80, p_by_depth=[0.2, 0.2, 0.2], ms_by_depth=ms)
-    assert any(exits)
-    assert exits.index(True) <= c.EXIT_STREAK + c.EXIT_CONFIRM + c.EXIT_BASELINE + 2
+    assert exits.index(True) + 1 == c.EXIT_STREAK + c.EXIT_CONFIRM + c.EXIT_BASELINE
+
+
+def test_plain_cost_follows_the_clock_when_no_hand_off_happens():
+    # A cluster leader never hands off, so its losing streak has no end.
+    c = _stale_dip_at_depth_zero()
+    ms = {0: 13.3, 1: 18.2, 2: 24.0, 3: 28.0}
+    _drive(c, 400, p_by_depth=[0.2, 0.2, 0.2], ms_by_depth=ms)
+    slow = {depth: 2 * cost for depth, cost in ms.items()}
+    _drive(c, 40, p_by_depth=[0.2, 0.2, 0.2], ms_by_depth=slow)
+    assert c.t[0] == pytest.approx(slow[0])
 
 
 def test_a_slower_clock_does_not_hand_off_winning_speculation():

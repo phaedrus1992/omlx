@@ -3073,7 +3073,7 @@ class _DepthController:
     # depth 1 beats the plain step). 16 cycles let the acceptance EMA
     # (ALPHA 0.08) climb back from a dip; in simulation 8 cycles still
     # parked ~40% of stale dips, 16 parks ~6%, and truly losing content
-    # exits by cycle ~37 (24 before this gate).
+    # exits by cycle ~37 (24 before this gate), plus ``EXIT_BASELINE``.
     EXIT_CONFIRM = 16
     # The plain step gets this many new samples before a hand-off. Its cost is
     # otherwise from another time, and a GPU clock that fell since then makes
@@ -3105,7 +3105,8 @@ class _DepthController:
         self.probe_left = 0
         self.exit_streak = 0
         self._streak_spec = 0  # speculative cycles in the current losing streak
-        self._baseline: List[float] = []  # plain steps measured for this streak
+        # The last plain steps measured for this streak.
+        self._baseline: deque[float] = deque(maxlen=self.EXIT_BASELINE)
         self._ms_probe = 0.0  # wall-time since any probe burst
         self._ms_explore = 0.0  # wall-time since a staleness-exploration burst
         # Measure each depth once (max..1), then the depth-0 plain step
@@ -3172,7 +3173,7 @@ class _DepthController:
         elif not self._baseline or len(self._baseline) >= self.EXIT_BASELINE:
             self.exit_streak = 0
             self._streak_spec = 0
-            self._baseline = []
+            self._baseline.clear()
 
         # Warmup sweep: keep walking max..1 until every depth is measured once.
         if self._warmup:
