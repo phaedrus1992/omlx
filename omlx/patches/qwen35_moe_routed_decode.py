@@ -57,7 +57,8 @@ in the same launches: the router gemv over all rows
 window variants of the launches above in which each threadgroup serves one
 row with the one-token source verbatim (threadgroups of one weight block for
 consecutive rows are adjacent, so shared experts are fetched once through
-the cache). Up to three rows select inside the gate+up launch; from four
+the cache). Up to three rows select inside the gate+up launch (none on an
+M1, see ``_TOPK_FOLD_MAX_ROWS``); from four
 rows on the recomputed selections cost more than the routing launch
 (``softmax_topk_rows``) they save, so it runs on its own. Every row is
 bit-identical to the fused one-token call on that row. This replaces the

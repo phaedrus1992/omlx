@@ -30,8 +30,9 @@ from .qwen35_moe_router import softmax_topk_rows
 logger = logging.getLogger(__name__)
 
 _PATCHED = False
-# Shorter prefill chunks keep the stock body. ``prompt_tiles`` makes the sorted
-# path faster on the M1 as soon as the grouped rows stop.
+# Shorter prefill chunks keep the stock body. On a 24-core M1 Max the sorted
+# path is faster with ``prompt_tiles`` as soon as the grouped rows stop, and not
+# slower for the layouts that ``prompt_tiles`` does not take.
 _MIN_TOKENS = M1_MOST_ROWS + 1 if get_apple_gpu_generation() == 13 else 1024
 
 
