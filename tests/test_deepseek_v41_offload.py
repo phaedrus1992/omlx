@@ -2,20 +2,26 @@
 """Resident/SSD equivalence and bounded Engram prefetch lifecycle."""
 
 import json
+import os
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, current_thread
+from threading import enumerate as live_threads
 from types import SimpleNamespace
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 from test_deepseek_v41 import raw_safetensors, write_checkpoint
 
+from omlx.oq import OQImatrixCollector
 from omlx.patches.deepseek_v41 import loading, storage
 from omlx.patches.deepseek_v41.convert import convert
 from omlx.patches.deepseek_v41.loading import load
 from omlx.patches.deepseek_v41.residency import deepseek_v41_residency_estimate
 from omlx.patches.deepseek_v41.storage import DiskEngramEmbedding, EngramPrefetch
+from omlx.prefill_helper import streaming
 
 
 def table(tmp_path):
@@ -66,6 +72,74 @@ def test_packed_resident_and_prefetched_rows_match(tmp_path, monkeypatch):
         prefetch.close()
         disk.close()
         resident.close()
+
+
+@pytest.mark.skipif(storage._READ_ROWS is None, reason="needs the built extension")
+def test_started_rows_match_and_never_serve_other_ids(tmp_path):
+    disk, resident = table(tmp_path), table(tmp_path)
+    resident.make_resident()
+    try:
+        assert not resident.start([[5]])
+        for asked in ([[5, 1, 5, 0]], [[2, 3]]):
+            assert disk.start([[5, 1, 5, 0]])
+            rows, expected = disk(mx.array(asked)), resident(mx.array(asked))
+            np.testing.assert_array_equal(rows.astype(mx.float32), expected.astype(mx.float32))
+    finally:
+        disk.close()
+        resident.close()
+    raw = np.random.default_rng(3).integers(0, 120, (3, 16), dtype=np.uint8)
+    for tag, dtype in storage.SAFETENSORS_NUMPY_DTYPES.items():
+        by_host = storage.decode_array(raw.view(dtype), tag)
+        by_mlx = storage.decode_array(mx.array(raw), tag)
+        assert mx.array_equal(by_host.astype(mx.float32), by_mlx.astype(mx.float32)).item(), tag
+
+
+@pytest.mark.skipif(storage._READ_ROWS is None, reason="needs the built extension")
+def test_a_table_cut_short_fails_the_verify_even_when_its_read_ends_late(converted):
+    model, _ = load(converted, engram_ssd_offload=True)
+    path = converted / "engram" / "model.safetensors"
+    whole = path.read_bytes()
+
+    def verify():
+        cache = model.language_model.make_cache()
+        mx.eval(model.language_model(mx.array([[3, 4, 5, 6, 7]]), cache=cache))
+        yield
+        yield model.language_model(mx.array([[8, 9, 10]]), cache=cache, n_confirmed=1)
+
+    try:
+        _, expected = verify()
+        broken = verify()
+        next(broken)
+        table = model.language_model.layers[3].engram.embed
+        os.truncate(path, table._weights.row_offsets(table._weight_key, [0])[1][0])
+        late = mx.sort(mx.random.uniform(shape=(1 << 23,), stream=mx.cpu), stream=mx.cpu)
+        mx.async_eval(late)
+        with pytest.raises(RuntimeError, match="n-gram"):
+            next(broken)
+        path.write_bytes(whole)
+        _, again = verify()
+        assert mx.array_equal(again, expected).item()
+    finally:
+        model.close()
+
+
+def test_a_drafted_cycle_leaves_another_requests_prefill_alone(converted, monkeypatch):
+    monkeypatch.setattr(storage, "_READ_ROWS", None)
+    model, _ = load(converted, engram_ssd_offload=True)
+    lm = model.language_model
+    try:
+        running, filling = lm.make_cache(), lm.make_cache()
+        mx.eval(lm(mx.array([[3, 4, 5, 6]]), cache=running))
+        first, second, third = (mx.array([[i, i + 1, i + 2]]) for i in (7, 10, 13))
+        lm.prefetch_engram(first, first[:, :0], cache=filling)
+        lm.prefetch_engram(second, first, cache=filling)
+        mx.eval(lm(first, cache=filling))
+        lm.dspark_expect(running, 7, mx.array([8, 9], mx.uint32))
+        lm.prefetch_engram(third, second, cache=filling)
+        mx.eval(lm(second, cache=filling))
+        assert filling[0].size() == 6
+    finally:
+        model.close()
 
 
 def test_prefetch_of_a_wide_verify_block_reads_the_rows_engram_asks_for(
@@ -132,7 +206,7 @@ def test_prefetch_drains_before_unmap(tmp_path, monkeypatch):
     disk.close()
 
 
-@pytest.mark.parametrize("tokens,admitted", [(8192, True), (16645, False)])
+@pytest.mark.parametrize("tokens,admitted", [(16645, True), (33289, False)])
 def test_wide_affine_prefetch_keeps_rows_and_enforces_bound(
     tmp_path, monkeypatch, tokens, admitted
 ):
@@ -352,6 +426,47 @@ def test_engram_next_chunk_carry_activates_across_chunks(converted, monkeypatch)
         assert len(table_reads) == 3
         assert language._engram_prefetch._pending is None
         assert not language._engram_next_prefetch.has_pending()
+    finally:
+        disk.close()
+
+
+def test_engram_carry_waits_for_active_chunk_last_table(converted, monkeypatch):
+    disk, _ = load(converted, engram_ssd_offload=True)
+    language = disk.language_model
+    cache = language.make_cache()
+    first_embed = language.layers[1].engram.embed
+    second_embed = language.layers[3].engram.embed
+    events = []
+    orig_first = first_embed._read_rows
+    orig_second = second_embed._read_rows
+
+    def read_first(rows):
+        events.append(("table0", int(rows.size)))
+        return orig_first(rows)
+
+    def read_second(rows):
+        events.append(("table1", int(rows.size)))
+        return orig_second(rows)
+
+    monkeypatch.setattr(first_embed, "_read_rows", read_first)
+    monkeypatch.setattr(second_embed, "_read_rows", read_second)
+    empty = mx.zeros((1, 0), dtype=mx.int32)
+    chunk1 = mx.array([[3, 4, 5]], dtype=mx.int32)
+    chunk2 = mx.array([[6, 7]], dtype=mx.int32)
+    try:
+        language.prefetch_engram(chunk1, empty, cache=cache)
+        language.prefetch_engram(chunk2, chunk1, cache=cache)
+        assert language._engram_next_prefetch.has_pending()
+        assert language._engram_next_prefetch._deferred is not None
+        assert language._engram_next_prefetch._pending is None
+        out = disk(chunk1, cache=cache)
+        mx.eval(out)
+        assert language._engram_next_prefetch._deferred is None
+        assert language._engram_next_prefetch._pending is not None
+        language.prefetch_engram(empty, chunk2, cache=cache)
+        out2 = disk(chunk2, cache=cache)
+        mx.eval(out2)
+        assert [tag for tag, _ in events] == ["table0", "table1", "table0", "table1"]
     finally:
         disk.close()
 
@@ -639,6 +754,27 @@ def test_direct_quantized_experts_and_dense_projection_match_export(converted, b
         exported.close()
 
 
+@pytest.mark.parametrize("nax", [True, False])
+def test_wo_a_loads_packed_only_with_nax(tmp_path, monkeypatch, nax):
+    source, _ = write_checkpoint(tmp_path, vision=False)
+    path = source / "model.safetensors"
+    weights = mx.load(str(path))
+    for key, value in weights.items():
+        if key.endswith(".attn.wo_a.weight"):
+            weights[key] = mx.ones(value.shape, mx.bfloat16)
+    mx.save_safetensors(str(path), weights)
+    monkeypatch.setattr(loading, "is_nax_available", lambda: nax)
+    model, _ = load(source)
+    try:
+        layers = model.language_model.layers
+        assert [hasattr(layer.attn.wo_a, "mode") for layer in layers] == [nax] * 5
+        OQImatrixCollector().install(model)
+        logits = model(mx.array([[3, 4]]), cache=model.language_model.make_cache())
+        assert mx.isfinite(logits).all().item()
+    finally:
+        model.close()
+
+
 def test_source_iterator_releases_mappings_before_yield(converted, monkeypatch):
     from omlx.patches.deepseek_v41 import convert as converter
 
@@ -690,30 +826,19 @@ def test_resident_reads_are_bounded_and_preserve_bytes(
     disk = table(tmp_path)
     reader = disk._weights
     expected, dtype = reader.read("w", np.arange(16))
-    source = reader._file
+    original = streaming.os.preadv
     requests = []
 
-    class TrackedFile:
-        def fileno(self):
-            return source.fileno()
+    def preadv(fd, buffers, offset):
+        requests.append(len(buffers[0]))
+        return original(fd, [buffers[0][:7]] if short_read else buffers, offset)
 
-        def seek(self, offset):
-            return source.seek(offset)
-
-        def readinto(self, buffer):
-            requests.append(len(buffer))
-            return source.readinto(buffer[:7] if short_read else buffer)
-
-        def close(self):
-            source.close()
-
-    reader._file = TrackedFile()
-    monkeypatch.setattr(storage, "RESIDENT_READ_BYTES", 31)
+    monkeypatch.setattr(streaming.os, "preadv", preadv)
     try:
         actual, actual_dtype = reader.read("w")
         assert actual_dtype == dtype
         np.testing.assert_array_equal(actual, expected)
-        assert len(requests) > 1 and max(requests) <= 31
+        assert max(requests) <= actual.nbytes + 2 * storage.PAGE_SIZE
         assert actual.flags.owndata
     finally:
         disk.close()
@@ -723,14 +848,14 @@ def test_resident_reads_are_bounded_and_preserve_bytes(
 def test_resident_read_rejects_unexpected_eof(tmp_path, monkeypatch, failed_key):
     disk = table(tmp_path)
     reader = disk._weights
-    source = reader._file
-    original = source.readinto
+    original = storage.read_uncached
     fail_at = reader._start + reader.header[failed_key]["data_offsets"][0]
 
-    def readinto(buffer):
-        return 0 if source.tell() >= fail_at else original(buffer)
+    def read_uncached(fd, offset, target):
+        end = 1 << 40 if offset >= fail_at else 0
+        original(fd, offset + end, target)
 
-    monkeypatch.setattr(source, "readinto", readinto)
+    monkeypatch.setattr(storage, "read_uncached", read_uncached)
     toggles = []
     original_fcntl = storage.fcntl.fcntl
 
@@ -740,7 +865,7 @@ def test_resident_read_rejects_unexpected_eof(tmp_path, monkeypatch, failed_key)
 
     monkeypatch.setattr(storage.fcntl, "fcntl", tracked_fcntl)
     try:
-        with pytest.raises(ValueError, match="Truncated tensor data"):
+        with pytest.raises(OSError, match="short read"):
             disk.make_resident()
         assert disk._resident is None
         if hasattr(storage.fcntl, "F_NOCACHE"):
@@ -863,6 +988,23 @@ def test_shard_reader_preserves_packed_bytes_after_close(tmp_path, monkeypatch):
         assert mx.array_equal(actual[name], value).item()
 
 
+def test_shard_load_stays_out_of_the_file_cache(tmp_path):
+    path = tmp_path / "shard.safetensors"
+    values = {name: mx.arange(1 << 20) for name in ("a", "b")}
+    mx.save_safetensors(str(path), values)
+    with path.open("rb+") as file:
+        os.fsync(file.fileno())
+        streaming._drop_cached(file.fileno())
+
+    loaded = loading._load_shard(path)
+
+    pages = np.memmap(path, np.uint8, "r")
+    cached = np.zeros(-(-len(pages) // storage.PAGE_SIZE), np.uint8)
+    assert not storage._MINCORE(pages.ctypes.data, len(pages), cached.ctypes.data)
+    assert not (cached & 1).any()
+    assert all(mx.array_equal(loaded[k], v).item() for k, v in values.items())
+
+
 def test_shard_reader_closes_on_invalid_checkpoint(tmp_path, monkeypatch):
     path = tmp_path / "invalid.safetensors"
     path.write_bytes(b"not a checkpoint")
@@ -943,6 +1085,132 @@ def test_decode_lookup_advises_every_page_before_copying(tmp_path, monkeypatch):
         # The I/O pool reads one tensor at a time; advice starts all of them.
         assert not reads
         assert [kind for kind, _ in events] == ["advise"] * 3 + ["read"] * 3
+    finally:
+        embed.close()
+
+
+def codable_table(tmp_path):
+    rng = np.random.default_rng(5)
+    kind = rng.integers(1000, size=(8192, 8), dtype=np.uint16)
+    kind[rng.random(kind.shape) > 0.01] %= 150
+    weights = rng.integers(1 << 30, size=(8192, 32), dtype=np.uint32)
+    stored = [weights, 0x3C00 + kind, 0xBC00 + kind // 3]
+    tensors = dict(zip("wsb", zip(stored, ("U32", "BF16", "BF16"))))
+    raw_safetensors(tmp_path / "scales.safetensors", tensors)
+    path = tmp_path / "scales.safetensors"
+    return DiskEngramEmbedding(path, "w", "s", bias_key="b", bits=4), stored
+
+
+def test_coded_scales_leave_one_read_for_a_cold_row(tmp_path, monkeypatch):
+    embed, stored = codable_table(tmp_path)
+    first_scale = embed._scales._start + stored[0].nbytes
+    pread, offsets = storage.os.pread, []
+
+    def counted(fd, count, offset):
+        offsets.append(offset)
+        return pread(fd, count, offset)
+
+    def check(rows):
+        for (part, _), whole in zip(embed._read_rows(rows), stored, strict=True):
+            np.testing.assert_array_equal(part, whole[rows])
+
+    no_room = SimpleNamespace(code_bytes=lambda: 1, code_scales=None)
+    no_room.drop_codes = lambda: 0
+    layers = [nn.Module() for _ in range(4)]
+    for layer, table in zip(layers[1:], (nn.Embedding(1, 1), embed, no_room)):
+        layer.engram = nn.Module()
+        layer.engram.embed = table
+    model = loading.Model.__new__(loading.Model)
+    nn.Module.__init__(model)
+    model.language_model = SimpleNamespace(pipeline_layers=layers)
+    monkeypatch.setattr(storage, "CODE_ROWS", 500)
+    try:
+        model.code_engram_scales(0)
+        assert embed._codes is None
+        model.code_engram_scales(8192 * 8)
+        for thread in live_threads():
+            if thread.name == "v41-engram-codes":
+                thread.join()
+        rare = (embed._codes == 0).any(axis=1)
+        assert 0 < rare.sum() < 1024
+        monkeypatch.setattr(storage.os, "pread", counted)
+        check(np.flatnonzero(~rare))
+        assert offsets and max(offsets) < first_scale
+        check(np.arange(8192))
+        for rows in (np.flatnonzero(rare)[:3], np.flatnonzero(~rare)[:3]):
+            expected = storage.decode_rows(
+                embed._read_rows(rows), rows.shape, 4, 32, True
+            )
+            embed.start(rows)
+            assert mx.array_equal(embed(mx.array(rows)), expected).item()
+        assert model.drop_engram_codes() == 8192 * 8
+        check(np.arange(8192))
+    finally:
+        embed.close()
+
+
+@pytest.mark.parametrize("end", ["drop_codes", "close"])
+def test_rows_read_while_scales_are_coded_match_and_ending_does_not_wait(
+    tmp_path, monkeypatch, end
+):
+    embed, stored = codable_table(tmp_path)
+    pread = storage.os.pread
+    half, more = Event(), Event()
+    blocks = []
+
+    def paused(fd, count, offset):
+        if count == 500 * 16:
+            blocks.append(offset)
+            if len(blocks) > 16:
+                half.set()
+                assert more.wait(5)
+        return pread(fd, count, offset)
+
+    monkeypatch.setattr(storage, "CODE_ROWS", 500)
+    monkeypatch.setattr(storage, "CODE_WORKERS", 1)
+    monkeypatch.setattr(storage.os, "pread", paused)
+    rows = np.arange(8192)
+    try:
+        embed.code_scales()
+        (coding,) = (t for t in live_threads() if t.name == "v41-engram-codes")
+        assert half.wait(5)
+        assert 0 < (embed._codes != 0).any(axis=1).sum() < 8192
+        for (part, _), whole in zip(embed._read_rows(rows), stored, strict=True):
+            np.testing.assert_array_equal(part, whole)
+        codes = weakref.ref(embed._codes)
+        getattr(embed, end)()
+        assert coding.is_alive() and codes() is None
+        more.set()
+        coding.join(5)
+        assert not coding.is_alive() and len(blocks) == 18
+    finally:
+        more.set()
+        embed.close()
+
+
+def test_cached_scales_leave_one_read_for_a_cold_row(tmp_path, monkeypatch):
+    path = tmp_path / "scales.safetensors"
+    raw = np.arange(8192 * 64, dtype=np.uint8).reshape(8192, 64) % 120
+    scales = np.arange(8192 * 2, dtype=np.uint8).reshape(8192, 2) % 100 + 60
+    raw_safetensors(path, {"a_weight": (raw, "F8_E4M3"), "b_scale": (scales, "F8_E8M0")})
+    embed = DiskEngramEmbedding(path, "a_weight", "b_scale")
+    first_scale = embed._scales._start + raw.nbytes
+    original, offsets = storage.os.pread, []
+
+    def counted(fd, count, offset):
+        offsets.append(offset)
+        return original(fd, count, offset)
+
+    monkeypatch.setattr(storage.os, "pread", counted)
+    try:
+        enough = storage.SCALE_CACHE_SHARE * scales.nbytes
+        assert storage.cache_scales([embed], enough - 1) is None
+        storage.cache_scales([embed], enough).join()
+        rows = np.arange(0, 8192, 8)
+        (weight, _), (scale, _) = embed._read_rows(rows)
+        np.testing.assert_array_equal(weight, raw[rows])
+        np.testing.assert_array_equal(scale, scales[rows])
+        assert offsets and max(offsets) < first_scale
     finally:
         embed.close()
 

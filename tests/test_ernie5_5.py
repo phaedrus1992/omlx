@@ -31,6 +31,8 @@ from omlx.models.vlm import VLMModelAdapter
 from omlx.oqh import format as oqh_format
 from omlx.oqh.loading import install_load_hook
 from omlx.patches import fp4_expert_rows
+from omlx.patches.moe_expert_offload import apply_moe_expert_offload
+from omlx.patches.moe_offload_compat import moe_offload_compatibility
 from omlx.patches.deepseek_v4 import apply_pooling_cache_support
 from omlx.patches.ernie5_5 import kernels, language, loading, sparse_prefill_available
 from omlx.patches.ernie5_5 import oq as ernie_oq
@@ -653,8 +655,8 @@ _TINY = dict(
 )
 
 
-def _release_values(rng, width=64):
-    hidden, vocab, experts = 128, 64, 8
+def _release_values(rng, width=64, experts=8):
+    hidden, vocab = 128, 64
     values = {}
 
     def add(name, kind, shape, std=None, fill=None):
@@ -792,7 +794,7 @@ def _fp8_blocks(values):
     return np.array(mx.to_fp8(mx.array(values / full))), scale
 
 
-def _write_release(path, values, fp4_experts, width=64):
+def _write_release(path, values, fp4_experts, width=64, experts=8):
     arrays = {}
     for name, (kind, value) in values.items():
         if kind == "expert" and fp4_experts:
@@ -839,6 +841,7 @@ def _write_release(path, values, fp4_experts, width=64):
         **_TINY,
         "moe_intermediate_size": width,
         "moe_latent_size": width,
+        "n_routed_experts": experts,
         "model_type": "ernie5_5_moe",
         "eos_token_id": 2,
         "dspark_block_size": 7,
@@ -916,6 +919,10 @@ def test_oq_builds_keep_release_tensors_and_order_by_level(tmp_path, monkeypatch
             for lm in (reference.language_model, built.language_model)
         ]
         assert mx.array_equal(*drafts).item()
+        assert moe_offload_compatibility(output) == (True, "")
+        streamed, _ = loading.load(output, processor=False, lazy=True)
+        assert apply_moe_expert_offload(streamed, output, 0.5) == 2
+        assert _rel(*(_logits(m, tokens[:1])[0] for m in (streamed, built))) < 0.01
         tensors = _output_tensors(output)
         expected = dict(tree_flatten(reference.parameters()))
         expert_bytes = 0
@@ -948,6 +955,24 @@ def test_oq_builds_keep_release_tensors_and_order_by_level(tmp_path, monkeypatch
             tensors[draft + ".weight"][0], first.view(mx.uint32)
         ).item()
     assert 0 < kl[6] < kl[3] < kl[2.5] < 0.5, kl
+
+
+def test_release_fp4_experts_stream_with_offload(tmp_path):
+    values = _release_values(np.random.default_rng(3), width=512, experts=16)
+    fp4 = _write_release(
+        tmp_path / "fp4", values, fp4_experts=True, width=512, experts=16
+    )
+    expert_bytes = 2 * 16 * 3 * (512 * 256 + 512 * 16)
+    before = mx.get_active_memory()
+    mx.reset_peak_memory()
+    streamed, _ = loading.load(fp4, processor=False, lazy=True)
+    assert apply_moe_expert_offload(streamed, fp4, 0.25) == 2
+    assert mx.get_peak_memory() - before < expert_bytes
+
+    reference, _ = loading.load(fp4, processor=False)
+    tokens = mx.array(np.random.default_rng(1).integers(3, 64, (1, 48)))
+    for row in (tokens[:, :1], tokens):
+        assert _rel(_logits(streamed, row)[0], _logits(reference, row)[0]) < 1e-4
 
 
 @pytest.mark.skipif(not oqh_fast.has_native(), reason="oQh kernels not built")
@@ -990,6 +1015,10 @@ def test_oqh_build_serves_rotated_experts(tmp_path, monkeypatch):
     reference, _ = loading.load(fp4, trust_remote_code=True)
     built, _ = loading.load(output, trust_remote_code=True)
     assert _kl(_logits(reference, tokens), _logits(built, tokens)) < 0.1
+    assert moe_offload_compatibility(output) == (True, "")
+    streamed, _ = loading.load(output, processor=False, lazy=True)
+    assert apply_moe_expert_offload(streamed, output, 0.5) == 2
+    assert _rel(_logits(streamed, tokens[:1])[0], _logits(built, tokens[:1])[0]) < 0.01
     x = mx.random.normal((1, 48, 128), key=mx.random.key(2)).astype(mx.bfloat16)
     for layer in built.language_model.layers[1:]:
         assert _rel(layer.ffn(x[:, :1]), layer.ffn(x)[:, :1]) < 0.03
@@ -1376,3 +1405,95 @@ def test_requests_draft_and_verify_together(monkeypatch, temp):
         generator.close()
     assert [len(tokens) for tokens in out.values()] == [24, 24]
     assert max(shared) == 2
+
+
+def _mxfp8_linear(width=1024, out=2048):
+    mx.random.seed(3)
+    return nn.QuantizedLinear.from_linear(
+        nn.Linear(width, out, bias=False), group_size=32, bits=8, mode="mxfp8"
+    )
+
+
+def _prefill_rows(rows, width=1024):
+    mx.random.seed(4)
+    return mx.random.normal((1, rows, width)).astype(mx.bfloat16)
+
+
+def _count_dense(monkeypatch, gpu_generation=14):
+    monkeypatch.setattr(language, "get_apple_gpu_generation", lambda: gpu_generation)
+    modules = []
+    real = language._dense_mxfp8
+
+    def counted(module, dtype):
+        modules.append(module)
+        return real(module, dtype)
+
+    monkeypatch.setattr(language, "_dense_mxfp8", counted)
+    return modules
+
+
+def test_short_prefill_keeps_the_quantized_matmul(monkeypatch):
+    dense = _count_dense(monkeypatch)
+    module, x = _mxfp8_linear(), _prefill_rows(language._DENSE_PREFILL_ROWS - 1)
+    assert mx.array_equal(language._linear(module, x), module(x)).item()
+    assert not dense
+
+
+def test_dense_prefill_skips_non_mxfp8_modules(monkeypatch):
+    dense = _count_dense(monkeypatch)
+    mx.random.seed(3)
+    module = nn.QuantizedLinear.from_linear(
+        nn.Linear(1024, 2048), group_size=64, bits=4
+    )
+    x = _prefill_rows(2048)
+    assert mx.array_equal(language._linear(module, x), module(x)).item()
+    assert not dense
+
+
+def test_long_prefill_linear_uses_dense_mxfp8(monkeypatch):
+    dense = _count_dense(monkeypatch)
+    module, x = _mxfp8_linear(), _prefill_rows(language._DENSE_PREFILL_ROWS)
+    out = language._linear(module, x)
+    assert dense == [module]
+    assert out.dtype == x.dtype and out.shape == module(x).shape
+    assert _rel(out, module(x)) < 2e-3
+
+
+def test_long_prefill_latent_projection_uses_dense_mxfp8(monkeypatch):
+    moe, x = _latent_moe("mxfp8")
+    rows = language._DENSE_PREFILL_ROWS
+    x = mx.concatenate([x] * (rows // x.shape[-2] + 1), axis=-2)[..., :rows, :]
+    ref = moe(x)
+    dense = _count_dense(monkeypatch)
+    out = moe(x)
+    assert any(m is moe.fc1_latent_proj for m in dense)
+    assert _rel(out, ref) < 1e-2
+
+
+@pytest.mark.parametrize("gpu_generation", [16, 17])
+def test_long_prefill_queries_and_groups_follow_gpu_gate(monkeypatch, gpu_generation):
+    mx.random.seed(8)
+    config = ModelConfig(
+        hidden_size=256, q_lora_rank=256, num_attention_heads=8, o_groups=2
+    )
+    attn = _real_shape_layer(HCAAttention(config, 0))
+    nn.quantize(
+        attn, group_size=32, bits=8, mode="mxfp8",
+        class_predicate=lambda path, _: path in ("wo_a", "wq_b"),
+    )
+    rows = language._DENSE_PREFILL_ROWS
+    qr = mx.random.normal((1, rows, 256)).astype(mx.bfloat16)
+    grouped = mx.random.normal((2, rows, 2048)).astype(mx.bfloat16)
+    wq_b = attn.wq_b
+    q_ref = mx.quantized_matmul(
+        qr[:, None],
+        wq_b.weight.reshape(attn.n_heads, attn.head_dim, -1),
+        wq_b.scales.reshape(attn.n_heads, attn.head_dim, -1),
+        transpose=True, group_size=32, bits=8, mode="mxfp8",
+    )
+    g_ref = attn.wo_a(grouped.reshape(2, 1, rows, 2048).swapaxes(0, 1)).swapaxes(1, 2)
+    dense = _count_dense(monkeypatch, gpu_generation)
+    q, g = attn._queries(qr), attn._project_groups(grouped, 1, rows)
+    assert dense == ([attn.wq_b, attn.wo_a] if gpu_generation == 16 else [])
+    assert q.shape == q_ref.shape and g.shape == g_ref.shape
+    assert _rel(q, q_ref) < 2e-3 and _rel(g, g_ref) < 2e-3

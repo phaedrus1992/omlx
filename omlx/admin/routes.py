@@ -10,6 +10,7 @@ This module provides HTTP routes for the admin panel including:
 
 import asyncio
 import copy
+import functools
 import inspect
 import json
 import logging
@@ -46,6 +47,7 @@ from .._version import __version__ as _omlx_version
 from ..api.markitdown import MARKITDOWN_MODEL_ID, markitdown_model_visible
 from ..api.openai_models import _coerce_tool_call_arguments
 from ..api.utils import _try_parse_json
+from ..custom_kernels.quant_matmul.fast import mlx_lacks_nax_kernels
 from ..engine.splash import (
     EXTERNAL_ENGINES,
     SPLASH_INSTALL_HINT,
@@ -74,9 +76,14 @@ from ..exceptions import (
 from ..logging_config import console_log_level, is_console_handler
 from ..lora_adapters import adapter_info, compatibility_problem, is_adapter_dir
 from ..model_discovery import (
+    JINA_OMNI_MODEL_TYPES,
     REASONING_EFFORT_LEVELS,
+    SKIP_VISION_ENCODER_MODEL_TYPES,
     _is_hf_cache_mlx_compatible,
     _resolve_hf_cache_entry,
+    is_dflash_draft_config,
+    model_directory_access_error,
+    model_directory_write_error,
 )
 from ..model_discovery import model_display_name as _model_display_name
 from ..model_profiles import (
@@ -86,6 +93,8 @@ from ..model_profiles import (
 )
 from ..model_settings import (
     MAX_LIGHTNING_MTP_DRAFT_TOKENS,
+    QWEN4_MOE_MODEL_TYPES,
+    InitialSettingsResult,
     ModelSettings,
     ModelSettingsManager,
     ane_prefill_backend,
@@ -104,7 +113,8 @@ from ..model_settings import (
     validate_kv_compression_settings,
 )
 from ..oqh import remote_search
-from ..oqh.format import is_oqh_checkpoint
+from ..oqh.format import is_oqh_checkpoint, reads_a8
+from ..patches.bailing_moe_v3_vl import is_ling_dspark_target, ling_dspark_weights
 from ..patches.deepseek_v4.chat_template_v4 import REASONING_EFFORT_PROMPTS
 from ..patches.deepseek_v41.encoding import REASONING_EFFORT_MAPPINGS
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
@@ -124,6 +134,7 @@ from ..settings import (
     ConcurrentPriority,
     SubKeyEntry,
     burst_decode_env,
+    resolve_model_dir,
 )
 from ..utils import gpu_power
 from ..utils.fatal import is_command_buffer_error
@@ -136,6 +147,7 @@ from ..utils.hardware import (
     get_total_memory_gb,
     parse_chip_info,
 )
+from ..utils.install import get_install_method
 from ..utils.model_loading import checkpoint_has_bf16_leaves, dflash_compatibility
 from ..utils.network import is_loopback_bind, is_loopback_bind_host
 from ..utils.release_check import (
@@ -170,12 +182,13 @@ from .benchmark import (
     _UPLOADED_SETTING_FIELDS,
     OMLX_AI_API_URL,
     OMLX_AI_BEST_URL,
+    OMLX_AI_HEADERS,
     _sanitize_upload_error,
     _upload_model_name,
 )
 from .benchmark import get_active_run as get_active_throughput_run
 from .benchmark import get_queue as get_throughput_queue
-from .hf_downloader import MODEL_FORMATS, _is_repo_id
+from .hf_downloader import MODEL_FORMATS, _free_disk_bytes, _is_repo_id
 from .recipe import (
     ALL_FIELDS,
     DEFAULTS,
@@ -308,9 +321,21 @@ def _ane_prefill_budget_error(settings: dict, model_type: str | None) -> str | N
     fraction = ane_prefill_fraction(
         settings.get("qwen35_ane_prefill_fraction"), model_type
     )
-    fused_down = bool(settings.get("qwen35_ane_prefill_fused_down"))
+    causal_pipeline = bool(settings.get("qwen35_ane_prefill_causal_pipeline"))
+    dual_ane = settings.get("qwen35_ane_prefill_dual_ane", True)
+    fused_down = dual_ane and bool(settings.get("qwen35_ane_prefill_fused_down"))
     cpu_enabled = bool(settings.get("qwen35_ane_prefill_cpu_enabled"))
     cpu_fraction = settings.get("qwen35_ane_prefill_cpu_fraction", 0.135) or 0.0
+    gdn = settings.get("qwen35_ane_prefill_gdn", True)
+    if causal_pipeline:
+        if fused_down:
+            return "Causal 2-chunk ANE pipeline cannot be combined with fused MLP/down offload."
+        if cpu_enabled:
+            return "Causal 2-chunk ANE pipeline cannot be combined with CPU prefill sharing."
+        if not dual_ane:
+            return "Causal 2-chunk ANE pipeline requires dual ANE."
+        if not gdn:
+            return "Causal 2-chunk ANE pipeline requires ANE GDN offload."
     if fused_down and fraction > 0.50:
         # The fused loader reuses the MLP fraction for the down projection and
         # rejects anything above 0.50.
@@ -321,7 +346,6 @@ def _ane_prefill_budget_error(settings: dict, model_type: str | None) -> str | N
             if fused_down
             else "MLP ANE and CPU fractions must total less than 1.0."
         )
-    gdn = settings.get("qwen35_ane_prefill_gdn", True)
     gdn_fraction = settings.get("qwen35_ane_prefill_gdn_fraction", 0.5) or 0.0
     cpu_gdn_fraction = settings.get("qwen35_ane_prefill_cpu_gdn_fraction", 0.0) or 0.0
     if cpu_enabled and gdn and gdn_fraction + cpu_gdn_fraction >= 1.0:
@@ -453,20 +477,22 @@ class ModelSettingsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     model_alias: str | None = None
+    additional_aliases: list[str] | None = None
     model_type_override: str | None = None
     max_context_window: int | None = None
     max_tokens: int | None = Field(default=None, ge=1)
     temperature: float | None = None
     top_p: float | None = None
     top_k: int | None = None
-    repetition_penalty: float | None = None
-    min_p: float | None = None
+    repetition_penalty: float | None = Field(default=None, ge=0)
+    min_p: float | None = Field(default=None, ge=0, le=1)
     presence_penalty: float | None = None
     force_sampling: bool | None = None
     max_tool_result_tokens: int | None = None
     chat_template_kwargs: dict[str, Any] | None = None
     forced_ct_kwargs: list[str] | None = None
     ttl_seconds: int | None = None
+    max_concurrent_requests: int | None = Field(default=None, ge=1)
     index_cache_freq: int | None = None
     enable_thinking: bool | None = None
     # Keep  thinking blocks in historical turns (None = auto, True when the
@@ -510,6 +536,9 @@ class ModelSettingsRequest(BaseModel):
     qwen35_ane_prefill_cpu_gdn_fraction: float | None = None
     qwen35_ane_prefill_cpu_threads: int | None = None
     qwen35_ane_prefill_cpu_shared_resource: bool | None = None
+    qwen35_ane_prefill_causal_pipeline: bool | None = None
+    qwen35_ane_prefill_attn_mlp_fraction: float | None = None
+    qwen35_ane_prefill_attn_q_gate: bool | None = None
     # A8 prefill (Qwen3.5/3.6/3.8, Qwen3.8 Flash-Next, DeepSeek V4.1, MiniMax M3)
     a8_prefill_enabled: bool | None = None
     a8_prefill_min_tokens: int | None = None
@@ -550,8 +579,11 @@ class ModelSettingsRequest(BaseModel):
     is_favorite: bool | None = None
     # Security: per-model opt-in for trust_remote_code (issue #926)
     trust_remote_code: bool | None = None
+    skip_vision_encoder: bool | None = None
     embedding_audio_enabled: bool | None = None
     embedding_audio_max_seconds: float | None = Field(default=None, gt=0)
+    embedding_query_prompt: str | None = None
+    embedding_document_prompt: str | None = None
 
     @field_validator("turboquant_kv_bits")
     @classmethod
@@ -620,11 +652,10 @@ def _normalize_profile_settings(
 ) -> dict[str, Any] | None:
     if value is None:
         return None
-    filtered = (filter_universal_fields if universal else filter_profile_fields)(value)
+    filter_fields = filter_universal_fields if universal else filter_profile_fields
     # Reuse the settings API's types and validators, preserving absent fields.
-    return ModelSettingsRequest.model_validate(filtered).model_dump(
-        exclude_unset=True, exclude_none=True
-    )
+    request = ModelSettingsRequest.model_validate(filter_fields(value))
+    return filter_fields(request.model_dump(exclude_unset=True))
 
 
 class ApplyRecipeRequest(BaseModel):
@@ -857,6 +888,7 @@ class GlobalSettingsRequest(BaseModel):
     ssd_cache_dir: str | None = None
     ssd_cache_max_size: str | None = None
     hot_cache_only: bool | None = None
+    cache_compression: bool | None = None
     hot_cache_write_through: bool | None = None
     ane_compile_cache: bool | None = None
     gdn_snapshot_storage: str | None = None
@@ -872,6 +904,8 @@ class GlobalSettingsRequest(BaseModel):
 
     # Usage history settings
     usage_history: bool | None = None
+
+    save_logs_to_disk: bool | None = None
 
     # HuggingFace settings
     hf_endpoint: str | None = None
@@ -894,7 +928,7 @@ class GlobalSettingsRequest(BaseModel):
     sampling_temperature: float | None = None
     sampling_top_p: float | None = None
     sampling_top_k: int | None = None
-    sampling_repetition_penalty: float | None = None
+    sampling_repetition_penalty: float | None = Field(default=None, ge=0.0)
 
     # Claude Code settings
     claude_code_mode: str | None = None
@@ -914,6 +948,7 @@ class GlobalSettingsRequest(BaseModel):
     integrations_openclaw_model: str | None = None
     integrations_hermes_model: str | None = None
     integrations_pi_model: str | None = None
+    integrations_omp_model: str | None = None
     integrations_vibe_model: str | None = None
     integrations_dsh_model: str | None = None
     integrations_openclaw_tools_profile: (
@@ -943,6 +978,7 @@ class GlobalSettingsRequest(BaseModel):
     splash_ane_prefill: bool | None = None
     splash_max_concurrent_requests: int | None = None
     splash_strict_thinking: bool | None = None
+    splash_exact_cached_states: bool | None = None
     transformers_engine_enabled: bool | None = None
     latest_transformers_enabled: bool | None = None
 
@@ -1087,7 +1123,10 @@ def _parse_hot_cache_max_size(value: str) -> int:
 _PAROQUANT_REASON = "Not supported on paroquant models yet (compatibility not verified)"
 
 
-_OQH_PREFILL_REASON = "A8 and ANE prefill do not read oQh weights."
+_OQH_PREFILL_REASON = (
+    "ANE prefill does not read oQh weights, and A8 prefill reads only dense "
+    "oQh version 2 builds."
+)
 
 
 def _paroquant_compat_for_model(model_info: dict) -> tuple[bool, str]:
@@ -1129,6 +1168,23 @@ def _dflash_compat_for_model(model_info: dict) -> tuple[bool, str]:
     if is_paro and model_type not in _PAROQUANT_DFLASH_MODEL_TYPES:
         return False, paro_reason
     return dflash_compatibility(model_type, model_info.get("engine_type"))
+
+
+def _is_dflash_draft_model(model_info: dict) -> bool:
+    if not model_info.get("is_helper"):
+        return False
+    try:
+        config = json.loads(
+            (Path(model_info.get("model_path") or "") / "config.json").read_text()
+        )
+    except (OSError, ValueError):
+        return False
+    return is_dflash_draft_config(config)
+
+
+def _vision_weight_size(model_info: dict) -> int:
+    text_only_size = model_info.get("text_only_size")
+    return model_info["estimated_size"] - text_only_size if text_only_size else 0
 
 
 def _external_engines_for_model(engine_pool, model_info: dict, settings) -> list[dict]:
@@ -1173,6 +1229,7 @@ def _external_engines_for_model(engine_pool, model_info: dict, settings) -> list
             "reason": reason,
             # The draft the engine needs that a download provides.
             "draft_repo": draft_repo,
+            "vision_encoder_bytes": _vision_weight_size(model_info),
         }
         for engine_id, label in EXTERNAL_ENGINES.items()
     ] + engines
@@ -1373,6 +1430,10 @@ def _mtp_compat_for_model(
     except Exception as e:
         return False, f"failed to read config: {e}"
     model_type = cfg.get("model_type")
+    if is_ling_dspark_target(cfg):
+        if ling_dspark_weights(model_path, cfg) is not None:
+            return True, ""
+        return False, "Ling 3.3 Flash requires a compatible BF16 draft in dspark/"
     if model_type in ("minimax_m3", "minimax_m3_vl"):
         # MiniMax M3.1 ships its DSpark draft in a dspark/ folder instead of
         # declaring MTP heads in the target config.
@@ -1469,7 +1530,7 @@ def _apply_log_level_runtime(level: str) -> None:
 
 async def _apply_model_dirs_runtime(
     model_dirs: list[str], *, writable: bool = True
-) -> tuple[bool, str]:
+) -> tuple[bool, str, InitialSettingsResult]:
     """
     Apply model directories change at runtime by re-scanning models.
 
@@ -1478,36 +1539,31 @@ async def _apply_model_dirs_runtime(
     2. Unload all currently loaded models
     3. Clear the entries dictionary
     4. Re-discover models from the new directories
-
-    Returns:
-        Tuple of (success, message)
     """
-    from pathlib import Path
-
-    from ..model_discovery import (
-        model_directory_access_error,
-        model_directory_write_error,
-    )
-    from ..server import _server_state
+    from ..server import _select_default_model, _server_state
 
     if _server_state.engine_pool is None:
-        return False, "Engine pool not initialized"
+        return False, "Engine pool not initialized", InitialSettingsResult([], [])
 
     if not model_dirs:
-        return False, "At least one model directory is required"
+        return (
+            False,
+            "At least one model directory is required",
+            InitialSettingsResult([], []),
+        )
 
-    primary_path = Path(model_dirs[0]).expanduser().resolve()
+    primary_path = resolve_model_dir(model_dirs[0])
     dir_error = (
         model_directory_write_error(primary_path, create=True)
-        if writable or not primary_path.exists()
+        if writable or not os.path.exists(primary_path)
         else model_directory_access_error(primary_path)
     )
     if dir_error is not None:
-        return False, dir_error
+        return False, dir_error, InitialSettingsResult([], [])
 
     active_model_dirs = [str(primary_path)]
     for model_dir in model_dirs[1:]:
-        model_path = Path(model_dir).expanduser().resolve()
+        model_path = resolve_model_dir(model_dir)
         access_error = model_directory_access_error(model_path)
         if access_error is not None:
             logger.warning(
@@ -1533,6 +1589,7 @@ async def _apply_model_dirs_runtime(
             logger.warning(f"Error unloading {model_id}: {e}")
 
     # Clear entries
+    had_models = bool(pool.get_model_ids())
     pool._entries.clear()
     pool._current_model_memory = 0
 
@@ -1551,39 +1608,43 @@ async def _apply_model_dirs_runtime(
         _hf_uploader.update_model_dirs(active_model_dirs)
 
     # Re-discover models from new directories
+    settings_result = InitialSettingsResult([], [])
     try:
         pool.discover_models(active_model_dirs, pinned_models)
         if _server_state.settings_manager is not None:
-            pool.apply_settings_overrides(_server_state.settings_manager)
+            settings_result = pool.apply_settings_overrides(
+                _server_state.settings_manager
+            )
     except Exception as e:
-        return False, f"Failed to discover models: {e}"
+        return False, f"Failed to discover models: {e}", settings_result
+
+    _select_default_model(pool, had_models=had_models)
 
     dir_count = len(active_model_dirs)
-    return True, (
+    return (
+        True,
         f"Re-discovered {pool.model_count} models "
-        f"from {dir_count} director{'ies' if dir_count > 1 else 'y'}"
+        f"from {dir_count} director{'ies' if dir_count > 1 else 'y'}",
+        settings_result,
     )
 
 
-async def _reload_models() -> tuple[bool, str]:
+async def _reload_models() -> tuple[bool, str, InitialSettingsResult]:
     """
     Reload models: re-read model_settings.json, re-scan dirs, re-apply overrides,
     and preload pinned models.
 
     This does NOT re-read settings.json (global settings). It only refreshes
     the model inventory and per-model settings.
-
-    Returns:
-        Tuple of (success, message)
     """
     from ..server import _server_state
 
     if _server_state.engine_pool is None:
-        return False, "Engine pool not initialized"
+        return False, "Engine pool not initialized", InitialSettingsResult([], [])
 
     global_settings = _get_global_settings()
     if global_settings is None:
-        return False, "Global settings not initialized"
+        return False, "Global settings not initialized", InitialSettingsResult([], [])
 
     # Re-read model_settings.json from disk
     settings_manager = _get_settings_manager()
@@ -1594,16 +1655,18 @@ async def _reload_models() -> tuple[bool, str]:
     model_dirs = [str(d) for d in global_settings.get_effective_model_dirs()]
 
     # Unload all, re-discover, re-apply overrides
-    success, msg = await _apply_model_dirs_runtime(model_dirs, writable=False)
+    success, msg, settings_result = await _apply_model_dirs_runtime(
+        model_dirs, writable=False
+    )
     if not success:
-        return False, msg
+        return False, msg, settings_result
 
     # Preload pinned models
     pool = _server_state.engine_pool
     if pool is not None:
         await pool.preload_pinned_models()
 
-    return True, msg
+    return True, msg, settings_result
 
 
 async def _apply_memory_guard_tier_runtime(
@@ -1673,6 +1736,9 @@ async def _apply_cache_settings_runtime(
     # These settings all affect objects constructed with each scheduler. Keep
     # the pool template synchronized before unloading existing engines.
     pool._scheduler_config.hot_cache_only = global_settings.cache.hot_cache_only
+    pool._scheduler_config.cache_compression = (
+        global_settings.cache.cache_compression
+    )
     pool._scheduler_config.hot_cache_write_through = (
         global_settings.cache.hot_cache_write_through
     )
@@ -2488,8 +2554,10 @@ _OMLX_THINKING_TOGGLE_TYPES = ("deepseek_v4", "minimax_m3")
 def reasoning_levels(model_info: dict) -> list[str]:
     """Return the chat reasoning slider stops, or [] when the model has none."""
     model_type = (model_info.get("config_model_type") or "").lower().replace("-", "_")
-    if model_type == "qwen4_moe":
+    if model_type in QWEN4_MOE_MODEL_TYPES:
         return ["off", "low", "high", "xhigh"]
+    if model_type in ("mistral_large5", "nemochonk"):
+        return ["low", "high", "max"]
     # K2 Horizon always thinks, so it has no "off" stop.
     forced = model_type == "k2_horizon"
     toggle = model_info.get("thinking_default") is not None or model_type.startswith(
@@ -2546,10 +2614,11 @@ def _model_options(model_info: dict, settings) -> dict:
         "ane_prefill_default_fraction": ane_prefill_fraction(None, model_type),
         "ane_prefill_mlp_fractions": [1 / 3, 0.5] if ane_backend == "k2" else [],
         "ane_prefill_shared_fractions": [0, 1 / 3, 1] if ane_backend == "k2" else [],
-        "embedding_audio_supported": model_type == "embedding_gemma2",
+        "embedding_audio_supported": model_type == "embedding_gemma2"
+        or model_type in JINA_OMNI_MODEL_TYPES,
         # Lets the settings UIs hide the toggle the save would reject.
         "a8_prefill_supported": (
-            not oqh
+            reads_a8(model_info.get("model_path") or "", model_type)
             and _oq_a8_model_supported(model_type)
             and _oq_a8_kernels_available()
         ),
@@ -2726,6 +2795,9 @@ async def list_models(is_admin: bool = Depends(require_admin)):
                     model_id,
                     exc_info=True,
                 )
+        vision_encoder_bytes = 0
+        if model_info.get("config_model_type") in SKIP_VISION_ENCODER_MODEL_TYPES:
+            vision_encoder_bytes = _vision_weight_size(model_info)
 
         model_data = {
             "id": model_id,
@@ -2761,6 +2833,7 @@ async def list_models(is_admin: bool = Depends(require_admin)):
                 or model_info.get("model_path") in referenced_drafts
                 or model_info.get("source_repo_id") in referenced_drafts
             ),
+            "is_dflash_draft": _is_dflash_draft_model(model_info),
             "engine_type": model_info.get("engine_type", "batched"),
             "model_type": model_info.get("model_type", "llm"),
             "config_model_type": model_info.get("config_model_type", ""),
@@ -2783,6 +2856,7 @@ async def list_models(is_admin: bool = Depends(require_admin)):
             "dflash_compatibility_reason": compat_reason,
             "mtp_compatible": mtp_compat_ok,
             "mtp_compatibility_reason": mtp_compat_reason,
+            "drafter_error": model_info.get("drafter_error"),
             "moe_expert_offload_supported": moe_offload_supported,
             "moe_offload_allows_mtp": (
                 (model_info.get("config_model_type") or "").replace("-", "_").lower()
@@ -2797,6 +2871,8 @@ async def list_models(is_admin: bool = Depends(require_admin)):
             "deepseek_v41_engram_resident_bytes": v41_resident_bytes,
             "deepseek_v41_engram_mmap_bytes": v41_mmap_bytes,
             "hy4_engram_ssd_offload_supported": hy4_engram_ssd_offload_supported,
+            "skip_vision_encoder_supported": vision_encoder_bytes > 0,
+            "vision_encoder_bytes": vision_encoder_bytes,
             "is_paroquant": is_paroquant,
             "paroquant_reason": paroquant_reason,
             "activation_fp16_supported": activation_fp16_supported,
@@ -2919,10 +2995,10 @@ async def unload_model(
     entry = engine_pool.get_entry(model_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Model not found: {model_id}")
-    if entry.engine is None:
-        raise HTTPException(status_code=400, detail=f"Model not loaded: {model_id}")
     if entry.is_loading:
         raise HTTPException(status_code=409, detail=f"Model still loading: {model_id}")
+    if entry.engine is None:
+        raise HTTPException(status_code=400, detail=f"Model not loaded: {model_id}")
 
     unloaded = await engine_pool.request_unload(model_id, reason="manual admin unload")
     if not unloaded:
@@ -3110,9 +3186,14 @@ async def import_mtplx(
 @router.post("/api/reload")
 async def reload_models(is_admin: bool = Depends(require_admin)):
     """Reload models: re-read model settings, re-discover models, preload pinned."""
-    success, message = await _reload_models()
+    success, message, settings_result = await _reload_models()
     if success:
-        return {"status": "ok", "message": message}
+        return {
+            "status": "ok",
+            "message": message,
+            "settings_pending": settings_result.pending,
+            "settings_error": settings_result.error,
+        }
     raise HTTPException(status_code=500, detail=message)
 
 
@@ -3194,6 +3275,7 @@ async def update_model_settings(
             status_code=400,
             detail="vlm_mtp_enabled and KV cache compression cannot both be enabled.",
         )
+    staged = copy.copy(entry)
     prev_engine_type = entry.engine_type  # Track for requires_reload check
     prev_load_signature = engine_pool._engine_runtime_signature(
         model_id, current_settings
@@ -3205,19 +3287,12 @@ async def update_model_settings(
         if alias_value == "":
             alias_value = None
         if alias_value is not None:
-            all_settings = settings_manager.get_all_settings()
-            for mid, ms in all_settings.items():
-                if mid != model_id and ms.model_alias == alias_value:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Alias '{alias_value}' is already used by model '{mid}'",
-                    )
-            for mid in engine_pool._entries:
-                if mid != model_id and mid == alias_value:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Alias '{alias_value}' conflicts with model directory name '{mid}'",
-                    )
+            _raise_if_alias_taken(
+                alias_value,
+                model_id=model_id,
+                settings_manager=settings_manager,
+                engine_pool=engine_pool,
+            )
             _raise_if_alias_conflicts_exposed_profiles(
                 alias_value=alias_value,
                 model_id=model_id,
@@ -3225,6 +3300,34 @@ async def update_model_settings(
                 engine_pool=engine_pool,
             )
         current_settings.model_alias = alias_value
+        if alias_value and alias_value in (current_settings.additional_aliases or []):
+            remaining = [
+                a for a in current_settings.additional_aliases if a != alias_value
+            ]
+            current_settings.additional_aliases = remaining or None
+    if "additional_aliases" in sent:
+        additional: list[str] = []
+        for raw in request.additional_aliases or []:
+            alias_value = raw.strip()
+            if (
+                not alias_value
+                or alias_value in additional
+                or alias_value == current_settings.model_alias
+            ):
+                continue
+            _raise_if_alias_taken(
+                alias_value,
+                model_id=model_id,
+                settings_manager=settings_manager,
+                engine_pool=engine_pool,
+            )
+            if alias_value in settings_manager.get_exposed_profile_model_ids():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Alias '{alias_value}' conflicts with an exposed profile model ID",
+                )
+            additional.append(alias_value)
+        current_settings.additional_aliases = additional or None
     if "model_type_override" in sent:
         valid_types = {
             "llm",
@@ -3249,7 +3352,6 @@ async def update_model_settings(
                 detail=f"Invalid model_type_override: {request.model_type_override}",
             )
         current_settings.model_type_override = override_value
-        # Update engine pool entry type immediately
         type_to_engine = {
             "llm": "batched",
             "vlm": "vlm",
@@ -3261,19 +3363,25 @@ async def update_model_settings(
             "decision": "decision",
         }
         if override_value:
-            entry.model_type = override_value
-            entry.engine_type = type_to_engine.get(override_value, "batched")
+            staged.model_type = override_value
+            staged.engine_type = type_to_engine.get(override_value, "batched")
         else:
             # Reset to auto-detected type
             from pathlib import Path
 
-            from ..model_discovery import detect_model_type
+            from ..model_discovery import (
+                TEXT_ONLY_VLM_ENGINE_MODEL_TYPES,
+                detect_model_type,
+            )
 
             detected_type = detect_model_type(Path(entry.model_path))
-            entry.model_type = detected_type
-            entry.engine_type = type_to_engine.get(detected_type, "batched")
-            if detected_type == "llm" and not engine_pool._has_mlx_lm_path(entry):
-                entry.engine_type = "vlm"
+            staged.model_type = detected_type
+            staged.engine_type = type_to_engine.get(detected_type, "batched")
+            if detected_type == "llm" and (
+                not engine_pool._has_mlx_lm_path(entry)
+                or entry.config_model_type in TEXT_ONLY_VLM_ENGINE_MODEL_TYPES
+            ):
+                staged.engine_type = "vlm"
     if "max_context_window" in sent:
         current_settings.max_context_window = request.max_context_window
     if "max_tokens" in sent:
@@ -3310,7 +3418,7 @@ async def update_model_settings(
     dropped_helper = None
     if "prefill_helper_node_id" in sent:
         supported = stage_adapter_for(
-            entry.config_model_type, entry.engine_type, entry.model_path
+            entry.config_model_type, staged.engine_type, entry.model_path
         )
         dropped_helper = current_settings.prefill_helper_node_id
         current_settings.prefill_helper_node_id = (
@@ -3375,6 +3483,8 @@ async def update_model_settings(
         current_settings.forced_ct_kwargs = request.forced_ct_kwargs
     if "ttl_seconds" in sent:
         current_settings.ttl_seconds = request.ttl_seconds
+    if "max_concurrent_requests" in sent:
+        current_settings.max_concurrent_requests = request.max_concurrent_requests
     if "index_cache_freq" in sent:
         # 0 means disable (reset to None)
         current_settings.index_cache_freq = (
@@ -3512,6 +3622,24 @@ async def update_model_settings(
         current_settings.qwen35_ane_prefill_cpu_shared_resource = bool(
             request.qwen35_ane_prefill_cpu_shared_resource
         )
+    if "qwen35_ane_prefill_causal_pipeline" in sent:
+        current_settings.qwen35_ane_prefill_causal_pipeline = bool(
+            request.qwen35_ane_prefill_causal_pipeline
+        )
+    if "qwen35_ane_prefill_attn_mlp_fraction" in sent:
+        value = request.qwen35_ane_prefill_attn_mlp_fraction
+        if value is not None and not 0.05 <= float(value) <= 1.0:
+            raise HTTPException(
+                status_code=400,
+                detail="Full-Attention MLP ANE fraction must be between 0.05 and 1.0.",
+            )
+        current_settings.qwen35_ane_prefill_attn_mlp_fraction = (
+            None if value is None else float(value)
+        )
+    if "qwen35_ane_prefill_attn_q_gate" in sent:
+        current_settings.qwen35_ane_prefill_attn_q_gate = bool(
+            request.qwen35_ane_prefill_attn_q_gate
+        )
     # INT8-activation (A8) prefill. Load-time like the ANE controls above: the
     # runtime signature re-creates a loaded model when this changes.
     if "a8_prefill_enabled" in sent:
@@ -3558,7 +3686,7 @@ async def update_model_settings(
         if engine_id is not None and engine_id != current_settings.external_engine:
             if engine_id == TRANSFORMERS_ENGINE:
                 reason = transformers_engine_problem(
-                    entry.engine_type,
+                    staged.engine_type,
                     _get_global_settings().integrations.transformers_engine_enabled,
                     entry.model_path,
                 )
@@ -3570,7 +3698,10 @@ async def update_model_settings(
                 )
             else:
                 target, reason = await asyncio.to_thread(
-                    engine_pool.splash_target, model_id, current_settings
+                    engine_pool.splash_target,
+                    model_id,
+                    current_settings,
+                    staged.engine_type,
                 )
                 if target is None:
                     raise HTTPException(status_code=400, detail=reason)
@@ -3585,7 +3716,7 @@ async def update_model_settings(
                 {
                     "model_path": entry.model_path,
                     "config_model_type": entry.config_model_type,
-                    "engine_type": entry.engine_type,
+                    "engine_type": staged.engine_type,
                 }
             )
             if not compat_ok:
@@ -3635,7 +3766,7 @@ async def update_model_settings(
                 {
                     "model_path": entry.model_path,
                     "config_model_type": entry.config_model_type,
-                    "engine_type": entry.engine_type,
+                    "engine_type": staged.engine_type,
                 }
             )
             if not compat_ok:
@@ -3733,28 +3864,19 @@ async def update_model_settings(
     if "guided_grammar" in sent:
         grammar = request.guided_grammar.strip() if request.guided_grammar else None
         current_settings.guided_grammar = grammar or None
-    _validate_model_settings(entry, current_settings.to_dict())
+    _validate_model_settings(staged, current_settings.to_dict())
     if request.is_pinned is not None:
         current_settings.is_pinned = request.is_pinned
-        # Also update the engine pool entry
-        entry.is_pinned = request.is_pinned
     if request.is_default is not None:
         current_settings.is_default = request.is_default
-        if server_state:
-            if request.is_default:
-                server_state.default_model = model_id
-            elif server_state.default_model == model_id:
-                # Unsetting the model that IS the current default must clear
-                # the pointer, not just this model's own flag -- otherwise the
-                # server keeps treating an unpinned model as default until the
-                # next restart re-derives it from persisted settings.
-                server_state.default_model = None
     if request.is_hidden is not None:
         current_settings.is_hidden = request.is_hidden
     if request.is_favorite is not None:
         current_settings.is_favorite = request.is_favorite
     if "trust_remote_code" in sent:
         current_settings.trust_remote_code = bool(request.trust_remote_code)
+    if "skip_vision_encoder" in sent:
+        current_settings.skip_vision_encoder = bool(request.skip_vision_encoder)
     if "embedding_audio_enabled" in sent:
         current_settings.embedding_audio_enabled = bool(
             request.embedding_audio_enabled
@@ -3762,6 +3884,12 @@ async def update_model_settings(
     if "embedding_audio_max_seconds" in sent:
         current_settings.embedding_audio_max_seconds = (
             request.embedding_audio_max_seconds
+        )
+    if "embedding_query_prompt" in sent:
+        current_settings.embedding_query_prompt = request.embedding_query_prompt or None
+    if "embedding_document_prompt" in sent:
+        current_settings.embedding_document_prompt = (
+            request.embedding_document_prompt or None
         )
 
     if is_diffusion_model:
@@ -3782,16 +3910,8 @@ async def update_model_settings(
             profile_settings = profile.get("settings", {}) or {}
             candidate = current_settings.to_dict()
             diverged = False
-            for key, expected in profile_settings.items():
-                # Profile None means "unconstrained" — candidate.to_dict()
-                # drops None, so treat profile None as no constraint to
-                # keep the comparison symmetric.
-                if expected is None:
-                    continue
-                if key not in candidate:
-                    diverged = True
-                    break
-                if candidate[key] != expected:
+            for key, expected in filter_profile_fields(profile_settings).items():
+                if candidate.get(key) != expected:
                     diverged = True
                     break
             if diverged:
@@ -3811,8 +3931,20 @@ async def update_model_settings(
                         settings=profile_settings,
                     )
 
-    # Persist settings
     settings_manager.set_settings(model_id, current_settings)
+
+    if "max_concurrent_requests" in sent:
+        await engine_pool.apply_model_concurrency_limit(model_id)
+    if request.is_pinned is not None:
+        entry.is_pinned = request.is_pinned
+    if request.is_default is not None and server_state:
+        if request.is_default:
+            server_state.default_model = model_id
+        elif server_state.default_model == model_id:
+            server_state.default_model = None
+    if "model_type_override" in sent:
+        entry.model_type = staged.model_type
+        entry.engine_type = staged.engine_type
     _release_unused_helper(settings_manager, dropped_helper)
     helper_fields = {"prefill_helper_node_id", "prefill_helper_layers"}
     if not _oq_a8_kernels_available():
@@ -3888,7 +4020,7 @@ async def update_model_settings(
             logger.warning(f"Auto-unload failed for {model_id}: {e}")
         if auto_unloaded and was_pinned:
             try:
-                await engine_pool._load_engine(model_id)
+                await engine_pool.get_engine(model_id)
                 auto_reloaded = True
                 logger.info(f"Auto-reloaded pinned model {model_id} with new settings.")
             except Exception as e:
@@ -3932,11 +4064,39 @@ def _require_model(model_id: str):
 def _model_aliases(
     settings_manager, *, exclude_model_id: str | None = None
 ) -> dict[str, str]:
-    return {
-        ms.model_alias: mid
+    aliases = {
+        alias: mid
         for mid, ms in settings_manager.get_all_settings().items()
-        if mid != exclude_model_id and ms.model_alias
+        if mid != exclude_model_id
+        for alias in ms.all_aliases()
     }
+    for alias, mid in settings_manager.get_unloaded_alias_owners().items():
+        if mid != exclude_model_id:
+            aliases.setdefault(alias, mid)
+    return aliases
+
+
+def _raise_if_alias_taken(
+    alias_value: str,
+    *,
+    model_id: str,
+    settings_manager,
+    engine_pool,
+):
+    owner = _model_aliases(settings_manager, exclude_model_id=model_id).get(
+        alias_value
+    )
+    if owner is not None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Alias '{alias_value}' is already used by model '{owner}'",
+        )
+    for mid in engine_pool._entries:
+        if mid != model_id and mid.lower() == alias_value.lower():
+            raise HTTPException(
+                status_code=400,
+                detail=f"Alias '{alias_value}' conflicts with model directory name '{mid}'",
+            )
 
 
 def _raise_if_profile_id_conflicts_model_id(
@@ -4038,9 +4198,13 @@ def _validate_model_settings(entry, settings):
             raise HTTPException(
                 status_code=400, detail="A8 prefill min tokens must be at least 1."
             )
+    model_path = getattr(entry, "model_path", "") or ""
     if (
-        settings.get("a8_prefill_enabled") or settings.get("qwen35_ane_prefill_enabled")
-    ) and is_oqh_checkpoint(getattr(entry, "model_path", "") or ""):
+        settings.get("a8_prefill_enabled")
+        and not reads_a8(model_path, entry.config_model_type)
+    ) or (
+        settings.get("qwen35_ane_prefill_enabled") and is_oqh_checkpoint(model_path)
+    ):
         raise HTTPException(status_code=400, detail=_OQH_PREFILL_REASON)
     if settings.get("a8_prefill_enabled"):
         if not _oq_a8_model_supported(getattr(entry, "config_model_type", "")):
@@ -4048,7 +4212,8 @@ def _validate_model_settings(entry, settings):
                 status_code=400,
                 detail=(
                     "A8 prefill is available only for Qwen3.5/3.6/3.8, "
-                    "Qwen3.8-Flash-Next, DeepSeek V4.1 and MiniMax M3 models."
+                    "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3, "
+                    "Muse Glimmer and Mistral Large 5 models."
                 ),
             )
         if settings.get("qwen35_ane_prefill_enabled"):
@@ -4405,7 +4570,10 @@ def _feature_problem(
     if name in ("turboquant", "index_cache"):
         is_paro, reason = _paroquant_compat_for_model(info)
         return reason if is_paro else None
-    if name in ("ane_prefill", "a8_prefill") and is_oqh_checkpoint(entry.model_path):
+    if (name == "ane_prefill" and is_oqh_checkpoint(entry.model_path)) or (
+        name == "a8_prefill"
+        and not reads_a8(entry.model_path, entry.config_model_type)
+    ):
         return _OQH_PREFILL_REASON
     if name == "ane_prefill":
         try:
@@ -4417,7 +4585,8 @@ def _feature_problem(
         if not _oq_a8_model_supported(entry.config_model_type):
             return (
                 "A8 prefill is available only for Qwen3.5/3.6/3.8, "
-                "Qwen3.8-Flash-Next, DeepSeek V4.1 and MiniMax M3 models."
+                "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3, "
+                "Muse Glimmer and Mistral Large 5 models."
             )
         if not _oq_a8_kernels_available() and not snapshot.get(
             "prefill_helper_node_id"
@@ -4539,7 +4708,9 @@ async def _apply_settings_snapshot(
 async def _fetch_omlx_ai(url: str, params: dict | None = None) -> dict:
     """GET JSON from omlx.ai through the server; failures surface as 502."""
     try:
-        resp = await asyncio.to_thread(requests.get, url, params=params, timeout=10)
+        resp = await asyncio.to_thread(
+            requests.get, url, params=params, headers=OMLX_AI_HEADERS, timeout=10
+        )
     except Exception as error:
         raise HTTPException(
             status_code=502, detail=f"omlx.ai lookup failed: {error}"
@@ -4610,7 +4781,7 @@ async def list_optimal_candidates(
     picks one to apply.
     """
     _require_model(model_id)
-    device = _local_device_info()
+    device = await asyncio.to_thread(_local_device_info)
     chip_name = device["chip_name"]
     chip_variant = device["chip_variant"] or ""
     model_name = _upload_model_name(model_id)
@@ -4771,6 +4942,7 @@ async def refresh_presets(is_admin: bool = Depends(require_admin)):
         resp = await asyncio.to_thread(
             requests.get,
             PRESET_REMOTE_URL,
+            headers=OMLX_AI_HEADERS,
             timeout=10,
         )
     except Exception as e:
@@ -4871,10 +5043,12 @@ async def get_server_info(is_admin: bool = Depends(require_admin)):
 
     Provides the configured host, port, and the list of user-facing
     aliases (hostnames/IPs) that the dashboard can use to render
-    selectable API URL hints.
+    selectable API URL hints. Also reports how oMLX was installed and
+    whether its MLX lacks the NAX kernels this Mac's GPU can use.
 
     Returns:
-        JSON object with ``host``, ``port``, and ``aliases``.
+        JSON object with ``host``, ``port``, ``aliases``, ``install_method``
+        and ``nax_kernels_missing``.
 
     Raises:
         HTTPException: 401 if not authenticated, 503 if server not initialized.
@@ -4896,6 +5070,8 @@ async def get_server_info(is_admin: bool = Depends(require_admin)):
         "host": global_settings.server.host,
         "port": global_settings.server.port,
         "aliases": aliases,
+        "install_method": get_install_method(),
+        "nax_kernels_missing": mlx_lacks_nax_kernels(),
     }
 
 
@@ -5250,6 +5426,7 @@ def _global_settings_response(global_settings):
             "ssd_cache_max_size": global_settings.cache.ssd_cache_max_size,
             "ssd_cache_auto_size_bytes": get_auto_ssd_cache_size(Path(cache_dir)),
             "hot_cache_only": global_settings.cache.hot_cache_only,
+            "cache_compression": global_settings.cache.cache_compression,
             "hot_cache_write_through": global_settings.cache.hot_cache_write_through,
             "ane_compile_cache": global_settings.cache.ane_compile_cache,
             "gdn_snapshot_storage": global_settings.cache.get_gdn_snapshot_storage(),
@@ -5265,6 +5442,9 @@ def _global_settings_response(global_settings):
         },
         "usage": {
             "usage_history": global_settings.usage.usage_history,
+        },
+        "logging": {
+            "save_to_disk": global_settings.logging.save_to_disk,
         },
         "huggingface": {
             "endpoint": global_settings.huggingface.endpoint,
@@ -5319,6 +5499,7 @@ def _global_settings_response(global_settings):
             "openclaw_model": global_settings.integrations.openclaw_model,
             "hermes_model": global_settings.integrations.hermes_model,
             "pi_model": global_settings.integrations.pi_model,
+            "omp_model": global_settings.integrations.omp_model,
             "vibe_model": global_settings.integrations.vibe_model,
             "copilot_model": global_settings.integrations.copilot_model,
             "dsh_model": global_settings.integrations.dsh_model,
@@ -5346,6 +5527,7 @@ def _global_settings_response(global_settings):
             "splash_ane_prefill": global_settings.integrations.splash_ane_prefill,
             "splash_max_concurrent_requests": global_settings.integrations.splash_max_concurrent_requests,
             "splash_strict_thinking": global_settings.integrations.splash_strict_thinking,
+            "splash_exact_cached_states": global_settings.integrations.splash_exact_cached_states,
             "transformers_engine_enabled": global_settings.integrations.transformers_engine_enabled,
             "latest_transformers_enabled": global_settings.integrations.latest_transformers_enabled,
         },
@@ -5470,6 +5652,7 @@ async def update_global_settings(
 
     # Track which settings were applied at runtime
     runtime_applied: list[str] = []
+    settings_result = InitialSettingsResult([], [])
     pending_embedding_batch_size: int | None = None
     previous_embedding_batch_size: int | None = None
     pending_max_concurrent_requests: int | None = None
@@ -5609,10 +5792,11 @@ async def update_global_settings(
 
     # Apply model settings
     new_dirs = None
-    if request.model_dirs is not None:
-        new_dirs = [d for d in request.model_dirs if d.strip()]
-    elif request.model_dir is not None:
-        new_dirs = [request.model_dir]
+    requested_dirs = request.model_dirs
+    if requested_dirs is None and request.model_dir is not None:
+        requested_dirs = [request.model_dir]
+    if requested_dirs is not None:
+        new_dirs = [d.strip() for d in requested_dirs if d.strip()]
 
     if new_dirs is not None:
         old_dirs = global_settings.model.model_dirs
@@ -5620,7 +5804,9 @@ async def update_global_settings(
             effective_dirs = [
                 str(d) for d in global_settings.get_effective_model_dirs(new_dirs)
             ]
-            success, msg = await _apply_model_dirs_runtime(effective_dirs)
+            success, msg, settings_result = await _apply_model_dirs_runtime(
+                effective_dirs
+            )
             if success:
                 global_settings.model.model_dirs = new_dirs
                 global_settings.model.model_dir = new_dirs[0] if new_dirs else None
@@ -5965,6 +6151,10 @@ async def update_global_settings(
         if request.hot_cache_only != global_settings.cache.hot_cache_only:
             global_settings.cache.hot_cache_only = request.hot_cache_only
             cache_changed = True
+    if request.cache_compression is not None:
+        if request.cache_compression != global_settings.cache.cache_compression:
+            global_settings.cache.cache_compression = request.cache_compression
+            cache_changed = True
     if request.hot_cache_write_through is not None:
         if (
             request.hot_cache_write_through
@@ -6058,6 +6248,9 @@ async def update_global_settings(
             await asyncio.to_thread(history.set_enabled, request.usage_history)
         runtime_applied.append("usage_history")
 
+    if request.save_logs_to_disk is not None:
+        global_settings.logging.save_to_disk = request.save_logs_to_disk
+
     # Apply HuggingFace settings (Live - immediately applied via env var)
     if request.hf_endpoint is not None:
         global_settings.huggingface.endpoint = request.hf_endpoint
@@ -6085,7 +6278,7 @@ async def update_global_settings(
             effective_dirs = [
                 str(d) for d in global_settings.get_effective_model_dirs()
             ]
-            success, msg = await _apply_model_dirs_runtime(
+            success, msg, settings_result = await _apply_model_dirs_runtime(
                 effective_dirs, writable=False
             )
             if not success:
@@ -6263,6 +6456,9 @@ async def update_global_settings(
     if "integrations_pi_model" in request.model_fields_set:
         global_settings.integrations.pi_model = request.integrations_pi_model
         integrations_changed = True
+    if "integrations_omp_model" in request.model_fields_set:
+        global_settings.integrations.omp_model = request.integrations_omp_model
+        integrations_changed = True
     if "integrations_vibe_model" in request.model_fields_set:
         global_settings.integrations.vibe_model = request.integrations_vibe_model
         integrations_changed = True
@@ -6348,6 +6544,11 @@ async def update_global_settings(
     if "splash_strict_thinking" in request.model_fields_set:
         global_settings.integrations.splash_strict_thinking = bool(
             request.splash_strict_thinking
+        )
+        integrations_changed = True
+    if "splash_exact_cached_states" in request.model_fields_set:
+        global_settings.integrations.splash_exact_cached_states = bool(
+            request.splash_exact_cached_states
         )
         integrations_changed = True
     if "transformers_engine_enabled" in request.model_fields_set:
@@ -6523,6 +6724,7 @@ async def update_global_settings(
             f"openclaw={global_settings.integrations.openclaw_model}, "
             f"hermes={global_settings.integrations.hermes_model}, "
             f"pi={global_settings.integrations.pi_model}, "
+            f"omp={global_settings.integrations.omp_model}, "
             f"markitdown_enabled={global_settings.integrations.markitdown_enabled}, "
             f"markitdown_expose_model={global_settings.integrations.markitdown_expose_model}, "
             f"markitdown_pdf_processing_engine={global_settings.integrations.markitdown_pdf_processing_engine}, "
@@ -6697,6 +6899,8 @@ async def update_global_settings(
         "message": message,
         "runtime_applied": runtime_applied,
         "claude_desktop": claude_desktop_result,
+        "settings_pending": settings_result.pending,
+        "settings_error": settings_result.error,
     }
 
 
@@ -6977,6 +7181,7 @@ async def get_logs(
 # =============================================================================
 
 
+@functools.cache
 def _get_engine_info() -> dict:
     """Get commit SHA and GitHub URL for engine packages.
 
@@ -8536,6 +8741,7 @@ async def probe_cache(
             block_tokens,
             extra_keys=None,
             model_name=model_name,
+            cache_revision=getattr(paged_cache, "cache_revision", None),
         )
         parent_hash = block_hash
 
@@ -8694,17 +8900,6 @@ async def get_recommended_models(
         )
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e))
-
-
-def _free_disk_bytes(path: str | Path) -> int:
-    """Free bytes on the volume holding `path` (or its nearest existing parent)."""
-    try:
-        check_path = Path(path).expanduser().resolve()
-        while not check_path.exists() and check_path.parent != check_path:
-            check_path = check_path.parent
-        return shutil.disk_usage(check_path).free
-    except OSError:
-        return 0
 
 
 @router.get("/api/hf/recommendations")
@@ -8908,7 +9103,7 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
     # (folder, row name, source type) of folders of GGUF models.
     gguf_folders: list[tuple[Path, str, str]] = []
     for model_dir in model_dirs:
-        if not model_dir.exists():
+        if model_directory_access_error(model_dir) is not None:
             continue
         for subdir in sorted(model_dir.iterdir()):
             if not subdir.is_dir() or subdir.name.startswith("."):
@@ -9047,7 +9242,7 @@ async def delete_hf_model(
     model_path = None
     parent_model_dir = None
     for model_dir in model_dirs:
-        if not model_dir.exists():
+        if model_directory_access_error(model_dir) is not None:
             continue
         candidate = model_dir / model_name
         if candidate.is_dir() and _is_listed_model_folder(candidate):
@@ -9150,6 +9345,8 @@ async def delete_hf_model(
 
 def _refresh_pool_after_delete(model_name: str, engine_pool, global_settings) -> None:
     """Forget a deleted model's entry and settings, then re-discover."""
+    from ..server import _select_default_model
+
     if engine_pool is None:
         return
     settings_manager = _get_settings_manager()
@@ -9170,6 +9367,7 @@ def _refresh_pool_after_delete(model_name: str, engine_pool, global_settings) ->
     )
     if settings_manager:
         engine_pool.apply_settings_overrides(settings_manager)
+    _select_default_model(engine_pool, had_models=True)
     logger.info("Model pool refreshed after deletion")
 
 
@@ -9524,6 +9722,21 @@ async def add_to_accuracy_queue(
             raise HTTPException(
                 status_code=400,
                 detail=f"Model {bench_request.model_id} is not a supported model (type: {entry.model_type})",
+            )
+        throughput = get_active_throughput_run()
+        if throughput is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"A throughput benchmark is already running "
+                    f"(bench_id={throughput.bench_id}, "
+                    f"model_id={throughput.request.model_id})."
+                ),
+            )
+        if get_throughput_queue():
+            raise HTTPException(
+                status_code=409,
+                detail="Throughput benchmarks are waiting in the queue.",
             )
 
     add_to_queue(bench_request)
@@ -10075,6 +10288,7 @@ async def get_active_benchmark(is_admin: bool = Depends(require_admin)):
         "model_id": run.request.model_id,
         "context_profile": run.request.context_profile.value,
         "force_lm_engine": run.request.force_lm_engine,
+        "hold_other_requests": run.request.hold_other_requests,
         # Reconnecting tabs need this to restore the disabled-dropdown UI
         # state. Never expose base_url/api_key here — model_id already
         # carries the external model name.
@@ -10153,12 +10367,15 @@ async def start_benchmark(
                 status_code=400,
                 detail=f"Model {bench_request.model_id} is not a supported model (type: {entry.model_type})",
             )
-        if engine_pool._distributed_deployment_for_entry(entry) is not None:
+        from .accuracy_benchmark import get_queue_status
+
+        accuracy_status = get_queue_status()
+        if accuracy_status["running"]:
             raise HTTPException(
-                status_code=400,
+                status_code=409,
                 detail=(
-                    f"Model {bench_request.model_id} is a cluster deployment; the "
-                    "throughput benchmark runs only on models served by this Mac."
+                    f"An accuracy benchmark is already running "
+                    f"(model_id={accuracy_status['current_model']})."
                 ),
             )
 
@@ -10334,7 +10551,7 @@ async def get_device_info(
     is_admin: bool = Depends(require_admin),
 ):
     """Get device hardware info and owner_hash for omlx.ai integration."""
-    device = _local_device_info()
+    device = await asyncio.to_thread(_local_device_info)
     owner_hash = None
     io_uuid = get_io_platform_uuid()
     if io_uuid:

@@ -16,6 +16,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+from .exceptions import InvalidRequestError
 from .model_profiles import (
     MODEL_SPECIFIC_PROFILE_FIELDS,
     RENAMED_FIELDS,
@@ -48,9 +49,13 @@ MOE_OFFLOAD_MTP_MODEL_TYPES = (
     "qwen4_exp",
     "qwen4_moe",
     "inkling2_loop",
+    "mistral_large5",
+    "bailing_moe_v3_vl",
 )
 
-QWEN4_EXP_MODEL_TYPES = frozenset({"qwen4_exp", "qwen4_moe"})
+QWEN4_MOE_MODEL_TYPES = frozenset({"qwen4_moe", "agnes_moe"})
+QWEN4_EXP_MODEL_TYPES = QWEN4_MOE_MODEL_TYPES | {"qwen4_exp", "agnes_pro"}
+LINEAR_ATTENTION_LAYER_TYPES = frozenset({"linear_attention", "agnes_delta_attention"})
 
 
 def is_qwen4_exp_model_type(model_type: str | None) -> bool:
@@ -62,7 +67,6 @@ def is_qwen4_exp_model_type(model_type: str | None) -> bool:
 # Paths that run the targeted projections from the checkpoint weights, or
 # bypass the model forward, so an adapter would be skipped without notice.
 _LORA_CONFLICTS = (
-    ("dflash_enabled", "DFlash"),
     ("vlm_mtp_enabled", "VLM MTP"),
     ("qwen35_ane_prefill_enabled", "ANE prefill"),
     ("moe_expert_offload_enabled", "MoE expert offload"),
@@ -71,12 +75,18 @@ _LORA_CONFLICTS = (
 )
 
 
+def _lora_conflicts(settings: dict) -> list[tuple[str, str]]:
+    return [
+        (key, label)
+        for key, label in _LORA_CONFLICTS
+        if settings.get(key)
+        and (key, settings[key]) != ("external_engine", "splash")
+    ]
+
+
 def lora_adapter_conflict(settings: dict) -> str | None:
     """Name the first enabled setting that cannot run with a LoRA adapter."""
-    for key, label in _LORA_CONFLICTS:
-        if settings.get(key):
-            return label
-    return None
+    return next((label for _, label in _lora_conflicts(settings)), None)
 
 
 def resolve_lora_conflicts(data: dict) -> tuple:
@@ -88,7 +98,7 @@ def resolve_lora_conflicts(data: dict) -> tuple:
     """
     if not data.get("lora_adapter"):
         return data, []
-    names = [key for key, _ in _LORA_CONFLICTS if data.get(key)]
+    names = [key for key, _ in _lora_conflicts(data)]
     if not names:
         return data, []
     resolved = dict(data)
@@ -116,16 +126,15 @@ def validate_moe_expert_offload(settings: dict, model_type: str | None = None) -
     # VLM MTP and DFlash have no offload-aware draft path at all.
     if any(settings.get(key) for key in ("vlm_mtp_enabled", "dflash_enabled")):
         raise ValueError(
-            "MoE expert offload cannot be combined with Lightning MTP, "
-            "VLM MTP, or DFlash; disable speculative decoding first."
+            "MoE expert offload cannot be combined with VLM MTP or DFlash."
         )
     # Settings can load before the checkpoint family is known.
     if settings.get("mtp_enabled") and model_type is not None:
         family = model_type.replace("-", "_").lower()
         if family not in MOE_OFFLOAD_MTP_MODEL_TYPES:
             raise ValueError(
-                "MoE expert offload cannot be combined with Lightning MTP, "
-                "VLM MTP, or DFlash; disable speculative decoding first."
+                "MoE expert offload cannot be combined with Lightning MTP "
+                "for this model family."
             )
 
 
@@ -162,10 +171,23 @@ def validate_ane_prefill(settings: dict, model_type: str | None) -> None:
     fraction = ane_prefill_fraction(
         settings.get("qwen35_ane_prefill_fraction"), model_type
     )
-    valid_fraction = 0 < fraction <= 1 if backend == "k2" else 0.05 <= fraction <= 0.90
+    causal_pipeline = bool(settings.get("qwen35_ane_prefill_causal_pipeline", False))
+    max_qwen_fraction = 1.0 if causal_pipeline else 0.90
+    valid_fraction = (
+        0 < fraction <= 1
+        if backend == "k2"
+        else 0.05 <= fraction <= max_qwen_fraction
+    )
     if not valid_fraction:
-        bounds = "in (0, 1]" if backend == "k2" else "between 0.05 and 0.90"
+        bounds = (
+            "in (0, 1]"
+            if backend == "k2"
+            else f"between 0.05 and {max_qwen_fraction:.2f}"
+        )
         raise ValueError(f"MLP ANE fraction must be {bounds}.")
+    attn_mlp_fraction = settings.get("qwen35_ane_prefill_attn_mlp_fraction")
+    if attn_mlp_fraction is not None and not 0.05 <= float(attn_mlp_fraction) <= 1.0:
+        raise ValueError("Full-Attention MLP ANE fraction must be between 0.05 and 1.0.")
     shared = settings.get("qwen35_ane_prefill_shared_fraction", 1.0)
     if shared is None or not 0 <= shared <= 1:
         raise ValueError("ANE shared fraction must be in [0, 1].")
@@ -272,6 +294,16 @@ def specprefill_draft(settings: Any) -> str | None:
     return _setting(settings, "specprefill_draft_model") or None
 
 
+def glimmer_int8_attention_on(settings: object) -> bool:
+    """A8 prefill reaches Glimmer attention only on the local BF16 path."""
+    return (
+        a8_prefill_on(settings)
+        and not _setting(settings, "activation_fp16_enabled")
+        and not _setting(settings, "turboquant_kv_enabled")
+        and not _setting(settings, "prefill_helper_node_id")
+    )
+
+
 def a8_prefill_on(settings: Any) -> bool:
     """A8 prefill only when it was saved on: it changes numerics."""
     return bool(_setting(settings, "a8_prefill_enabled"))
@@ -283,6 +315,8 @@ _A8_EXACT_MODEL_TYPES = (
     "deepseek_v41",
     "minimax_m3",
     "minimax_m3_vl",
+    "muse_glimmer",
+    "mistral_large5",
 )
 
 
@@ -290,9 +324,10 @@ def oq_a8_model_supported(config_type: str | None) -> bool:
     """True for the model families the A8 prefill paths can route.
 
     Qwen3.5/3.6/3.8 match by prefix. Qwen3.8-Flash-Next (``qwen4_exp``),
-    ``qwen4_moe``, DeepSeek V4.1 and MiniMax M3/M3.1 match exactly: only those validated
-    checkpoint families have routed-expert A8, so a ``qwen4`` prefix would
-    admit unvalidated models.
+    ``qwen4_moe``, DeepSeek V4.1, MiniMax M3/M3.1, dense Muse Glimmer and
+    Mistral Large 5 (``mistral_large5``) match exactly: only those validated
+    checkpoint families have routed-expert A8 or model-local dense wrappers,
+    so a ``qwen4`` prefix would admit unvalidated models.
     """
     config_type = str(config_type or "").lower().replace("-", "_")
     return config_type in _A8_EXACT_MODEL_TYPES or config_type.startswith(
@@ -388,9 +423,13 @@ class ModelSettings:
         chat_template_kwargs: Extra chat template keyword arguments.
         forced_ct_kwargs: Keys in chat_template_kwargs that cannot be overridden.
         ttl_seconds: Auto-unload after idle seconds (None = no TTL).
+        max_concurrent_requests: Requests this model serves at once (None = global).
         model_type_override: "llm", "vlm", "embedding", "reranker", "decision",
             or None (auto-detect).
         model_alias: API-visible alternative to the directory name.
+        additional_aliases: Further API-visible names for the same loaded
+            model. They resolve like model_alias but are not used for display
+            or exposed profile IDs.
         index_cache_freq: IndexCache: every Nth layer keeps indexer (DeepSeek DSA
             only; GLM-5.2 uses its native checkpoint schedule).
         enable_thinking: Explicit toggle for thinking/reasoning mode (None = auto).
@@ -433,9 +472,9 @@ class ModelSettings:
             (zero lets Accelerate choose).
         qwen35_ane_prefill_cpu_shared_resource: Use dispatch_apply's
             shared-resource scheduling attributes for manually sharded CPU work.
-        a8_prefill_enabled: Route eligible Qwen3.5/3.6/3.8, DeepSeek V4.1 and
-            MiniMax M3 prefill matmuls through the INT8-activation (QxA8)
-            tensor kernels.
+        a8_prefill_enabled: Route eligible Qwen3.5/3.6/3.8, DeepSeek V4.1,
+            MiniMax M3, Muse Glimmer and Mistral Large 5 prefill matmuls
+            through the INT8-activation (QxA8) tensor kernels.
             Prefill only, and only a speed-up on hardware with native INT8
             tensor operations -- M5-series and newer. On anything older it
             applies only to a Prefill Accelerator Mac's layers. Off unless
@@ -447,24 +486,31 @@ class ModelSettings:
             GS64 routed experts, shared expert and dense projections. MiniMax
             M3/M3.1 covers its affine GS64 routed experts (NVFP4 experts stay
             on the A16 path), shared expert and dense projections except the
-            sparse-attention indexer.
+            sparse-attention indexer. Muse Glimmer covers its affine GS64
+            dense attention and MLP projections; the LM head stays on A16. Its
+            global attention also runs in INT8 after 32,768 prompt tokens.
+            Mistral Large 5 covers its affine GS64 dense projections (except
+            the router gate, decay/beta and sparse-attention indexer) and the
+            routed-expert up projection (MXFP4 or affine GS64); the down
+            projection, MTP draft head and LM head stay on A16.
             Mutually exclusive with qwen35_ane_prefill_enabled.
         a8_prefill_min_tokens: Shortest sequence routed to the kernels.
         moe_expert_offload_enabled: Stream MoE expert weights from the
             checkpoint on demand instead of keeping them all resident (fits
             models larger than memory; costs decode speed). Requires reload.
-        moe_expert_offload_resident_fraction: Fraction of each layer's experts
-            kept resident (0 < f <= 1, default 0.25).
+        moe_expert_offload_resident_fraction: Fraction of routed experts kept
+            resident (0 < f <= 1, default 0.25). Nano can distribute this
+            budget unevenly across layers.
         specprefill_enabled: Enable SpecPrefill (experimental sparse prefill for MoE).
         specprefill_draft_model: Path to draft model for SpecPrefill.
         specprefill_keep_pct: Keep rate for SpecPrefill (0.1–0.5).
         specprefill_threshold: Min tokens to trigger SpecPrefill.
-        dflash_enabled: Enable DFlash speculative decoding. Qwen4 MoE, Qwen3.5-family,
-            Qwen3, Laguna and MiMo V2 targets, and GLM-5.3, Gemma 4 and Muse
+        dflash_enabled: Enable DFlash speculative decoding. Qwen4 MoE, Qwen3.8
+            Flash Next, Qwen3.5-family, Qwen3, Laguna and MiMo V2 targets, and GLM-5.3, Gemma 4 and Muse
             Glimmer VLM targets, draft inside the batched engine (Lightning
             MTP verify path with greedy or sampled acceptance; Qwen3, Laguna,
-            MiMo V2, Gemma 4 and Muse Glimmer speculate for single requests
-            only). Other model types load without DFlash.
+            MiMo V2 and Gemma 4 speculate for single requests only). Other
+            model types load without DFlash.
         dflash_draft_model: Path/repo for DFlash draft checkpoint (None = the
             draft bundled in the target's ``dflash/`` directory, as MiMo V2
             ships it).
@@ -518,12 +564,14 @@ class ModelSettings:
         None  # Keys that cannot be overridden by API requests
     )
     ttl_seconds: Optional[int] = None  # Auto-unload after idle seconds (None = no TTL)
+    max_concurrent_requests: int | None = None
     model_type_override: Optional[str] = (
         None  # "llm", "vlm", "embedding", "reranker", "decision", or None (auto)
     )
     model_alias: Optional[str] = (
         None  # API-visible name (alternative to directory name)
     )
+    additional_aliases: Optional[list[str]] = None
     index_cache_freq: Optional[int] = (
         None  # IndexCache: every Nth layer keeps indexer (DeepSeek DSA only)
     )
@@ -594,6 +642,9 @@ class ModelSettings:
     qwen35_ane_prefill_cpu_gdn_fraction: float = 0.0
     qwen35_ane_prefill_cpu_threads: int = 8
     qwen35_ane_prefill_cpu_shared_resource: bool = True
+    qwen35_ane_prefill_causal_pipeline: bool = False
+    qwen35_ane_prefill_attn_mlp_fraction: Optional[float] = None
+    qwen35_ane_prefill_attn_q_gate: bool = False
 
     # oQ mixed-bit QxA8 prefill kernels for Qwen3.5/3.6/3.8 and Qwen3.8 Flash-Next.
     #
@@ -686,6 +737,8 @@ class ModelSettings:
     # (modeling_*.py, tokenization_*.py). Off by default — see issue #926.
     trust_remote_code: bool = False
 
+    skip_vision_encoder: bool = False
+
     # Embedding models with an audio tower (EmbeddingGemma 2): load it so
     # /v1/embeddings accepts items[].audio. Off by default because the tower is
     # resident even for text-only requests (EmbeddingGemma 2: 0.88 -> 1.46 GB).
@@ -695,6 +748,9 @@ class ModelSettings:
     # The model's context still bounds it: EmbeddingGemma 2 fits about 327 s
     # (8192 tokens at 40 ms each); longer inputs get the token-limit error.
     embedding_audio_max_seconds: Optional[float] = None
+
+    embedding_query_prompt: Optional[str] = None
+    embedding_document_prompt: Optional[str] = None
 
     # Metadata
     display_name: Optional[str] = None
@@ -707,6 +763,11 @@ class ModelSettings:
         # The ddtree verify mode was removed; stored settings run as adaptive.
         if self.dflash_verify_mode == "ddtree":
             self.dflash_verify_mode = "adaptive"
+        if (
+            self.max_concurrent_requests is not None
+            and self.max_concurrent_requests < 1
+        ):
+            raise ValueError("max_concurrent_requests must be at least 1")
         if a8_prefill_on(self) and self.a8_prefill_min_tokens < 1:
             raise ValueError("a8_prefill_min_tokens must be at least 1")
         # Both accelerate the same Qwen3.5 prefill projections by wrapping
@@ -774,6 +835,14 @@ class ModelSettings:
                     "turn it off or remove the adapter"
                 )
 
+    def all_aliases(self) -> list[str]:
+        """Return model_alias followed by additional_aliases, without duplicates."""
+        aliases = [self.model_alias] if self.model_alias else []
+        for alias in self.additional_aliases or []:
+            if alias and alias not in aliases:
+                aliases.append(alias)
+        return aliases
+
     def to_dict(self) -> dict:
         """Convert to dictionary, excluding None values.
 
@@ -802,12 +871,22 @@ class ModelSettings:
         # Get valid field names
         valid_fields = {f.name for f in fields(cls)}
 
-        # Filter to only valid keys
         filtered_data = {
-            k: v for k, v in rename_legacy_fields(data).items() if k in valid_fields
+            k: copy.deepcopy(v)
+            for k, v in rename_legacy_fields(data).items()
+            if k in valid_fields
         }
 
         return cls(**filtered_data)
+
+
+@dataclass
+class InitialSettingsResult:
+    """Outcome of saving initial settings for newly discovered models."""
+
+    added: list[str]
+    pending: list[str]
+    error: str | None = None
 
 
 class ModelSettingsManager:
@@ -833,6 +912,7 @@ class ModelSettingsManager:
         self.templates_file = self.base_path / "global_templates.json"
         self._lock = threading.Lock()
         self._settings: Dict[str, ModelSettings] = {}
+        self._unloaded: dict[str, dict[str, Any]] = {}
         self._profiles: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self._templates: Dict[str, Dict[str, Any]] = {}
 
@@ -962,6 +1042,7 @@ class ModelSettingsManager:
 
         If the file doesn't exist or is invalid, starts with empty settings.
         """
+        self._unloaded = {}
         if not self.settings_file.exists():
             logger.debug(f"Settings file not found: {self.settings_file}")
             self._settings = {}
@@ -990,6 +1071,7 @@ class ModelSettingsManager:
                     _drop_ui_default_mtp_depth(model_data)
                 if dflash_ui_values:
                     _drop_dflash_ui_values(model_data)
+                record = model_data
                 # Settings saved before the vlm_mtp exclusivity rule may
                 # combine vlm_mtp_enabled with processor-backed settings;
                 # __post_init__ would raise and the except below would drop
@@ -1029,6 +1111,7 @@ class ModelSettingsManager:
                     logger.warning(
                         f"Failed to load settings for model '{model_id}': {e}"
                     )
+                    self._unloaded[model_id] = record
 
             logger.info(f"Loaded settings for {len(self._settings)} models")
 
@@ -1039,20 +1122,28 @@ class ModelSettingsManager:
             logger.error(f"Failed to load settings file: {e}")
             self._settings = {}
 
-    def _save(self) -> None:
+    def _save(
+        self,
+        settings: dict[str, ModelSettings] | None = None,
+        unloaded: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
         """Save settings to the JSON file.
 
         Must be called while holding the lock.
         """
+        if settings is None:
+            settings = self._settings
+        if unloaded is None:
+            unloaded = self._unloaded
+        models = {model_id: value.to_dict() for model_id, value in settings.items()}
+        for model_id, record in unloaded.items():
+            models.setdefault(model_id, record)
         data = {
             "version": SETTINGS_VERSION,
-            "models": {
-                model_id: settings.to_dict()
-                for model_id, settings in self._settings.items()
-            },
+            "models": models,
         }
         self._write_settings_file(data)
-        logger.debug(f"Saved settings for {len(self._settings)} models")
+        logger.debug(f"Saved settings for {len(settings)} models")
 
     def _write_settings_file(self, data: dict) -> None:
         """Replace the settings file with ``data`` atomically."""
@@ -1097,41 +1188,45 @@ class ModelSettingsManager:
         with self._lock:
             return model_id in self._settings
 
-    def add_initial_settings(self, initial: dict[str, dict[str, Any]]) -> list[str]:
+    def add_initial_settings(
+        self, initial: dict[str, dict[str, Any]]
+    ) -> InitialSettingsResult:
         """Save settings for models that have none yet.
 
         Only the new records are added to the file. Records already on disk
         keep their content, including fields or records this build cannot
         load. Nothing is written when the file cannot be read. Returns the
-        IDs of the models that were added.
+        outcome, with the IDs of models whose settings could not be saved in
+        ``pending`` and the reason in ``error``.
         """
         with self._lock:
             pending = [mid for mid in initial if mid not in self._settings]
             if not pending:
-                return []
+                return InitialSettingsResult([], [])
             data: Any = {"version": SETTINGS_VERSION, "models": {}}
-            if self.settings_file.exists():
-                try:
+            try:
+                if self.settings_file.exists():
                     data = json.loads(self.settings_file.read_text(encoding="utf-8"))
-                except (OSError, ValueError) as e:
-                    logger.warning(f"Initial model settings not saved: {e}")
-                    return []
+            except (OSError, ValueError) as e:
+                return InitialSettingsResult([], pending, str(e))
             models = data.setdefault("models", {}) if isinstance(data, dict) else None
             if not isinstance(models, dict):
-                logger.warning("Initial model settings not saved: invalid file")
-                return []
+                return InitialSettingsResult([], pending, "invalid settings file")
             added = {
                 mid: ModelSettings.from_dict(initial[mid])
                 for mid in pending
                 if mid not in models
             }
             if not added:
-                return []
+                return InitialSettingsResult([], [])
             for mid, settings in added.items():
                 models[mid] = settings.to_dict()
-            self._write_settings_file(data)
+            try:
+                self._write_settings_file(data)
+            except OSError as e:
+                return InitialSettingsResult([], list(added), str(e))
             self._settings.update(added)
-            return list(added)
+            return InitialSettingsResult(list(added), [])
 
     def get_settings_for_request(
         self,
@@ -1171,21 +1266,23 @@ class ModelSettingsManager:
             settings: The settings to apply.
         """
         with self._lock:
-            # Handle exclusive default constraint
+            updated = self._settings.copy()
+            updated[model_id] = ModelSettings.from_dict(settings.to_dict())
+            unloaded = self._unloaded
             if settings.is_default:
-                for mid, s in self._settings.items():
-                    if mid != model_id and s.is_default:
-                        s.is_default = False
-                        logger.info(
-                            f"Cleared is_default from model '{mid}' "
-                            f"(new default: '{model_id}')"
-                        )
+                for mid, current in self._settings.items():
+                    if mid != model_id and current.is_default:
+                        updated[mid] = copy.copy(current)
+                        updated[mid].is_default = False
+                unloaded = {
+                    mid: {k: v for k, v in record.items() if k != "is_default"}
+                    for mid, record in unloaded.items()
+                }
 
-            # Store a copy of the settings
-            self._settings[model_id] = ModelSettings.from_dict(settings.to_dict())
+            self._save(updated, unloaded)
+            self._settings = updated
+            self._unloaded = unloaded
             logger.info(f"Updated settings for model '{model_id}'")
-
-            self._save()
 
     def delete_settings(self, model_id: str) -> bool:
         """Remove all persisted state for a model (settings + profiles).
@@ -1201,8 +1298,9 @@ class ModelSettingsManager:
         """
         with self._lock:
             removed = False
-            if model_id in self._settings:
-                del self._settings[model_id]
+            if model_id in self._settings or model_id in self._unloaded:
+                self._settings.pop(model_id, None)
+                self._unloaded.pop(model_id, None)
                 self._save()
                 removed = True
             if model_id in self._profiles:
@@ -1250,11 +1348,27 @@ class ModelSettingsManager:
                 for model_id, settings in self._settings.items()
             }
 
+    def get_unloaded_alias_owners(self) -> Dict[str, str]:
+        """Map the aliases held by preserved unloaded records to their model IDs."""
+        with self._lock:
+            owners: Dict[str, str] = {}
+            for model_id, record in self._unloaded.items():
+                if model_id in self._settings:
+                    continue
+                aliases = [record.get("model_alias")]
+                additional = record.get("additional_aliases")
+                if isinstance(additional, list):
+                    aliases += additional
+                for alias in aliases:
+                    if isinstance(alias, str) and alias:
+                        owners.setdefault(alias, model_id)
+            return owners
+
     def get_model_id_for_alias(self, alias: str) -> Optional[str]:
-        """Return the model ID whose ``model_alias`` is ``alias``, if any."""
+        """Return the model ID that has ``alias`` as model or additional alias."""
         with self._lock:
             for model_id, settings in self._settings.items():
-                if settings.model_alias and settings.model_alias == alias:
+                if alias in settings.all_aliases():
                     return model_id
             return None
 
@@ -1500,6 +1614,17 @@ class ModelSettingsManager:
                     )
             return None
 
+    def get_exposed_profile_runtime_settings(
+        self, model_id: str
+    ) -> list[ModelSettings]:
+        """Return the runtime settings of every exposed profile of ``model_id``."""
+        with self._lock:
+            return [
+                self._runtime_settings_with_profile_locked(model_id, profile)
+                for profile in self._profiles.get(model_id, {}).values()
+                if profile.get("expose_as_model")
+            ]
+
     def get_exposed_profile_model_ids(
         self,
         *,
@@ -1559,11 +1684,12 @@ class ModelSettingsManager:
                     )
 
         for mid, settings in self._settings.items():
-            if settings.model_alias and settings.model_alias in candidate_ids:
-                raise ValueError(
-                    f"Exposed profile model ID '{settings.model_alias}' "
-                    f"conflicts with model alias for '{mid}'"
-                )
+            for alias in settings.all_aliases():
+                if alias in candidate_ids:
+                    raise ValueError(
+                        f"Exposed profile model ID '{alias}' "
+                        f"conflicts with model alias for '{mid}'"
+                    )
 
         existing_ids: set[str] = set()
         for base_model_id, profiles in self._profiles.items():
@@ -2109,6 +2235,9 @@ class ModelSettingsManager:
             raise
 
 
+_THINKING_OFF_EFFORTS = frozenset({"none", "off", "no_think"})
+
+
 def forced_ct_keys(settings: "ModelSettings | None") -> set[str]:
     """Chat-template keys a request is not allowed to override."""
     if settings is None:
@@ -2126,6 +2255,10 @@ def merge_chat_template_request_kwargs(
       1. ``settings.chat_template_kwargs``
       2. the dedicated ``enable_thinking`` / ``preserve_thinking`` toggles
       3. per-request kwargs, except keys listed in ``forced_ct_kwargs``
+
+    A request effort of ``none``, ``off`` or ``no_think`` also sets
+    ``enable_thinking=False`` unless the request sets ``enable_thinking``. The
+    effort stays for templates that ignore ``enable_thinking``.
     """
     merged: dict[str, Any] = {}
     forced_keys = forced_ct_keys(settings)
@@ -2141,7 +2274,21 @@ def merge_chat_template_request_kwargs(
             merged["preserve_thinking"] = settings.preserve_thinking
 
     if request_ct_kwargs:
-        for key, value in request_ct_kwargs.items():
+        if "chat_template" in request_ct_kwargs:
+            raise InvalidRequestError(
+                "chat_template_kwargs cannot set chat_template; the model's chat "
+                "template is always used.",
+                field="chat_template_kwargs",
+            )
+        request_kwargs = dict(request_ct_kwargs)
+        effort = request_kwargs.get("reasoning_effort")
+        if (
+            "reasoning_effort" not in forced_keys
+            and isinstance(effort, str)
+            and effort.strip().lower() in _THINKING_OFF_EFFORTS
+        ):
+            request_kwargs.setdefault("enable_thinking", False)
+        for key, value in request_kwargs.items():
             if key not in forced_keys:
                 merged[key] = value
 

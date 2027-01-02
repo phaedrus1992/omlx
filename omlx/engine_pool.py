@@ -19,9 +19,12 @@ import gc
 import json
 import logging
 import time
+import traceback
 from collections import OrderedDict
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, replace
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -31,6 +34,7 @@ if TYPE_CHECKING:
     from .model_settings import ModelSettingsManager
 
 import mlx.core as mx
+from mlx_lm.utils import maybe_set_recommended_wired_limit
 
 from . import gguf
 from .engine import BaseEngine, BatchedEngine
@@ -38,6 +42,7 @@ from .engine.decision import DecisionEngine
 from .engine.embedding import EmbeddingEngine
 from .engine.reranker import RerankerEngine
 from .engine.splash import (
+    EXPERT_STREAM_FAMILIES,
     EXTERNAL_ENGINES,
     SplashEngine,
     SplashOptions,
@@ -63,6 +68,7 @@ from .engine.vlm import OCR_MODEL_GENERATION_DEFAULTS, VLMBatchedEngine
 from .engine_core import get_mlx_executor, shutdown_mlx_executor
 from .exceptions import (
     DEFAULT_CEILING_ADVICE,
+    EnginePoolError,
     InsufficientMemoryError,
     ModelBusyError,
     ModelLoadingError,
@@ -74,22 +80,34 @@ from .exceptions import (
 )
 from .lora_adapters import adapter_info
 from .model_discovery import (
+    REALTIME_VOICE_MODEL_TYPES,
+    SKIP_VISION_ENCODER_MODEL_TYPES,
     VLM_NATIVE_TEXT_MODEL_TYPES,
     detect_model_type,
     format_size,
     is_realtime_stt_model,
 )
+from .custom_kernels.nax import is_nax_available
 from .custom_kernels.quant_matmul import fast as quant_fast
 from .model_settings import (
+    InitialSettingsResult,
     ModelSettings,
     a8_prefill_on,
     ced_prefill_on,
     dflash_draft_quant_on,
     ane_prefill_backend,
     ane_prefill_fraction,
+    glimmer_int8_attention_on,
     is_qwen4_exp_model_type,
+    lora_adapter_conflict,
     specprefill_draft,
     validate_ane_prefill,
+)
+from .oqh.format import is_oqh_checkpoint
+from .patches.bailing_moe_v3_vl import MODEL_TYPE as LING_VL_MODEL_TYPE
+from .patches.bailing_moe_v3_vl import (
+    ling_dspark_resident_bytes,
+    ling_dspark_weights,
 )
 from .patches.ernie5_5.loading import draft_head_bytes as ernie5_5_draft_head_bytes
 from .patches.inkling2 import INKLING2_MODEL_TYPES
@@ -98,6 +116,7 @@ from .patches.inkling2.dspark import (
     load_inkling2_dspark_drafter,
 )
 from .patches.minimax_m3_dspark import bundled_dspark_path, load_minimax_dspark_drafter
+from .patches.mistral_large5.compact_estimate import compaction_saving_bytes
 from .patches.qwen35_yarn import yarn_factor
 from .prefill_helper.adapters import adapter_for_model as prefill_stage_adapter
 from .prefill_helper.lending import lending_note
@@ -146,6 +165,10 @@ def _touch_gpu() -> None:
 # Stop keep-warm ticks after this long without requests, so an idle laptop
 # with a resident model still lets the GPU reach its idle power state.
 _GPU_KEEP_WARM_IDLE_WINDOW_S = 300.0
+
+client_disconnect_waiter: ContextVar[
+    tuple[asyncio.Task | None, Callable[[], Awaitable[None]]] | None
+] = ContextVar("client_disconnect_waiter", default=None)
 
 # Claude Desktop tier alias slots. When ``ClaudeCodeSettings.desktop_enabled``
 # is set, oMLX exposes these slot IDs as derived (non-persisted) model IDs
@@ -348,6 +371,19 @@ def _set_decode_cap(scheduler: object, value: int) -> None:
         logger.warning("Live decode cap update failed", exc_info=True)
 
 
+def _clear_traceback_locals(exc: BaseException) -> None:
+    pending: list[BaseException | None] = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if current is not None and id(current) not in seen:
+            seen.add(id(current))
+            traceback.clear_frames(current.__traceback__)
+            if isinstance(current, AttributeError):
+                current.obj = None
+            pending += (current.__cause__, current.__context__)
+
+
 @dataclass
 class EngineEntry:
     """Per-model state in the engine pool."""
@@ -427,6 +463,8 @@ class EngineEntry:
     load_failed: bool = False  # Sticky until the next discovery refresh
     load_failure_message: str | None = None
     load_failure_at: float | None = None
+    drafter_error: str | None = None
+    profile_load_failures: dict[tuple, str] = field(default_factory=dict)
 
 
 class EnginePool:
@@ -498,6 +536,7 @@ class EnginePool:
         self._failed_load_reclaim_tasks: set[asyncio.Task[None]] = set()
         self._failed_load_reclaim_task: asyncio.Task[None] | None = None
         self._shutting_down = False
+        self._request_hold: tuple[asyncio.Task | None, asyncio.Event] | None = None
         # Last logged forced-offload state per (model_id, kind).
         self._offload_warn_state: dict[tuple[str, str], bool] = {}
         # Idle GPU keep-warm ticker (see _touch_gpu). Configured by the server
@@ -617,6 +656,18 @@ class EnginePool:
             else entry.estimated_size
         )
 
+    @staticmethod
+    def _mistral5_compaction_saving(
+        entry: EngineEntry, runtime_settings: object
+    ) -> int:
+        if (
+            entry.config_model_type != "mistral_large5"
+            or getattr(runtime_settings, "moe_expert_offload_enabled", False)
+            or not is_nax_available()
+        ):
+            return 0
+        return compaction_saving_bytes(entry.model_path)
+
     def _entry_runtime_resident_size(
         self,
         entry: EngineEntry,
@@ -674,6 +725,21 @@ class EnginePool:
             # on other weights. Keep the allowance on the resident remainder.
             removed = plan_engram_ssd(entry.model_path).table_bytes
             base = min(base, max(0, entry.estimated_size - int(removed * 1.05)))
+        if (
+            entry.config_model_type in SKIP_VISION_ENCODER_MODEL_TYPES
+            and entry.text_only_size
+            and getattr(runtime_settings, "skip_vision_encoder", False)
+        ):
+            base = min(base, entry.text_only_size)
+        saved = self._mistral5_compaction_saving(entry, runtime_settings)
+        if saved:
+            if log_decision:
+                logger.info(
+                    "Expert compaction takes %s off the projected memory for %s",
+                    format_size(saved),
+                    entry.model_id,
+                )
+            base -= saved
         extra = _qwen35_cpu_share_estimated_bytes(entry.model_path, runtime_settings)
         if extra is None:
             # An enabled CPU path with unreadable geometry must not silently
@@ -743,7 +809,9 @@ class EnginePool:
         if drafter_id and dflash_batched_supported(
             entry.config_model_type, entry.engine_type
         ):
-            extra += self._dflash_drafter_estimated_bytes(drafter_id, runtime_settings)
+            extra += self._dflash_drafter_estimated_bytes(
+                drafter_id, runtime_settings, self._concurrency_limit(entry.model_id)
+            )
         elif getattr(runtime_settings, "mtp_enabled", False) and (
             entry.config_model_type in ("minimax_m3", "minimax_m3_vl")
         ):
@@ -751,7 +819,9 @@ class EnginePool:
             # neither the DFlash quantization nor the window setting.
             dspark_path = bundled_dspark_path(entry.model_path)
             if dspark_path is not None:
-                extra += self._dflash_drafter_estimated_bytes(str(dspark_path), None)
+                extra += self._dflash_drafter_estimated_bytes(
+                    str(dspark_path), None, self._concurrency_limit(entry.model_id)
+                )
         elif (
             getattr(runtime_settings, "mtp_enabled", False)
             and entry.config_model_type in INKLING2_MODEL_TYPES
@@ -762,16 +832,28 @@ class EnginePool:
                 extra += draft.stat().st_size + 201024 * 256 * 2
         elif (
             getattr(runtime_settings, "mtp_enabled", False)
+            and entry.config_model_type == LING_VL_MODEL_TYPE
+            and entry.engine_type == "vlm"
+        ):
+            config = json.loads((Path(entry.model_path) / "config.json").read_text())
+            draft = ling_dspark_weights(entry.model_path, config)
+            if draft is not None:
+                extra += ling_dspark_resident_bytes(draft)
+        elif (
+            getattr(runtime_settings, "mtp_enabled", False)
             and entry.config_model_type == "ernie5_5_moe"
         ):
             extra += ernie5_5_draft_head_bytes(entry.model_path)
-        lora_path = getattr(runtime_settings, "lora_adapter", None)
-        if lora_path and (info := adapter_info(lora_path)) is not None:
-            extra += info.resident_bytes
+        lora_paths = self._lora_adapter_set(entry.model_id, runtime_settings) or [
+            getattr(runtime_settings, "lora_adapter", None)
+        ]
+        for lora_path in lora_paths:
+            if lora_path and (info := adapter_info(lora_path)) is not None:
+                extra += info.resident_bytes
         return base + extra
 
     def _dflash_drafter_estimated_bytes(
-        self, drafter_id: str, runtime_settings: object
+        self, drafter_id: str, runtime_settings: object, rows: int
     ) -> int:
         """Weights of the batched DFlash drafter plus its per-row context rings."""
         drafter_entry = self._entries.get(drafter_id)
@@ -794,7 +876,6 @@ class EnginePool:
             # bf16 checkpoints shrink by bits/16 plus scales; the selector
             # codebooks stay unquantized, so keep a third as headroom.
             weights = int(weights * max(bits / 16 + 0.05, 0.34))
-        rows = int(getattr(self._scheduler_config, "max_num_seqs", 8) or 8)
         try:
             row_bytes = context_bytes_per_row(
                 config, getattr(runtime_settings, "dflash_draft_window_size", None)
@@ -1306,6 +1387,7 @@ class EnginePool:
         self,
         model_id: str,
         runtime_settings: object | None = None,
+        lora_adapters: list[str | None] | None = None,
     ) -> tuple[tuple[str, str], ...] | None:
         settings = runtime_settings
         if settings is None and self._settings_manager is not None:
@@ -1341,6 +1423,7 @@ class EnginePool:
         add("trust_remote_code", bool(data.get("trust_remote_code", False)))
         add("external_engine", data.get("external_engine") or None)
         add("index_cache_freq", normalized_index_cache_freq())
+        add("skip_vision_encoder", bool(data.get("skip_vision_encoder", False)))
         # Embedding audio tower residency is decided at load. The audio length
         # only matters while the tower is loaded.
         audio_active = bool(data.get("embedding_audio_enabled", False))
@@ -1413,6 +1496,8 @@ class EnginePool:
         add("a8_prefill_enabled", oq_a8_active)
         if oq_a8_active:
             add("a8_prefill_min_tokens", data.get("a8_prefill_min_tokens", 128))
+            if entry is not None and entry.config_model_type == "muse_glimmer":
+                add("glimmer_int8_attention", glimmer_int8_attention_on(data))
 
         ane_active = bool(data.get("qwen35_ane_prefill_enabled", False))
         model_type = entry.config_model_type if entry else None
@@ -1450,6 +1535,18 @@ class EnginePool:
             )
             add("qwen35_ane_prefill_max_layers", data.get("qwen35_ane_prefill_max_layers", 64))
             add("qwen35_ane_prefill_dual_ane", data.get("qwen35_ane_prefill_dual_ane", True))
+            causal_active = bool(data.get("qwen35_ane_prefill_causal_pipeline", False))
+            if causal_active:
+                add("qwen35_ane_prefill_causal_pipeline", True)
+                if data.get("qwen35_ane_prefill_attn_mlp_fraction") is not None:
+                    add(
+                        "qwen35_ane_prefill_attn_mlp_fraction",
+                        data.get("qwen35_ane_prefill_attn_mlp_fraction"),
+                    )
+                add(
+                    "qwen35_ane_prefill_attn_q_gate",
+                    bool(data.get("qwen35_ane_prefill_attn_q_gate", False)),
+                )
             add("qwen35_ane_prefill_gdn", data.get("qwen35_ane_prefill_gdn", True))
             if data.get("qwen35_ane_prefill_gdn", True):
                 add(
@@ -1522,7 +1619,7 @@ class EnginePool:
             add("vlm_mtp_draft_model", data.get("vlm_mtp_draft_model"))
             add("vlm_mtp_draft_block_size", data.get("vlm_mtp_draft_block_size"))
 
-        add("lora_adapter", data.get("lora_adapter") or None)
+        add("lora_adapter", lora_adapters or data.get("lora_adapter") or None)
 
         loopcd_active = bool(data.get("loopcd_enabled", False))
         add("loopcd_enabled", loopcd_active)
@@ -1530,6 +1627,43 @@ class EnginePool:
             add("loopcd_skip_thinking", data.get("loopcd_skip_thinking", False))
 
         return tuple(signature)
+
+    def _lora_adapter_set(
+        self, model_id: str, runtime_settings: object | None
+    ) -> list[str | None] | None:
+        entry = self._entries.get(model_id)
+        manager = self._settings_manager
+        if (
+            entry is None
+            or manager is None
+            or entry.engine_type not in ("batched", "vlm")
+            or self._entry_is_diffusion_model(entry)
+            or entry.config_model_type in REALTIME_VOICE_MODEL_TYPES
+            or entry.model_format == "gguf"
+            or self._distributed_deployment_for_entry(entry) is not None
+        ):
+            return None
+        profiles = manager.get_exposed_profile_runtime_settings(model_id)
+        if not profiles:
+            return None
+        base = manager.get_settings(model_id)
+        settings = runtime_settings or base
+        adapter = settings.lora_adapter or None
+        others = [m for m in (base, *profiles) if (m.lora_adapter or None) != adapter]
+        if not others or settings.external_engine:
+            return None
+
+        def key(member: ModelSettings) -> tuple:
+            signature = self._engine_runtime_signature(model_id, member)
+            return (
+                tuple(item for item in signature if item[0] != "lora_adapter"),
+                lora_adapter_conflict(member.to_dict()),
+            )
+
+        wanted = key(settings)
+        adapters = {adapter}
+        adapters.update(m.lora_adapter or None for m in others if key(m) == wanted)
+        return sorted(adapters, key=str) if len(adapters) > 1 else None
 
     def _wanted_specprefill_draft(
         self, entry: EngineEntry, runtime_settings: object | None
@@ -1604,26 +1738,48 @@ class EnginePool:
         async with self._lock:
             _set_concurrency_limits(self._scheduler_config, value)
             for entry in list(self._entries.values()):
-                engine = entry.engine if entry is not None else None
-                # Cluster ranks build their schedulers from the deployment.
-                if engine is None or getattr(
-                    engine, "_prefill_memory_guard_managed_externally", False
-                ):
-                    continue
-                config = getattr(engine, "_scheduler_config", None)
-                if config is not None:
-                    _set_concurrency_limits(config, value)
-                core = getattr(getattr(engine, "_engine", None), "engine", None)
-                scheduler = getattr(core, "scheduler", None)
-                if scheduler is None:
-                    continue
-                _set_concurrency_limits(scheduler.config, value)
-                executor = getattr(core, "_mlx_executor", None)
-                if executor is None:
-                    continue
-                # A shut-down executor means the engine is stopping.
-                with suppress(RuntimeError):
-                    executor.submit(_set_decode_cap, scheduler, value)
+                self._apply_concurrency_limit(
+                    entry, self._concurrency_limit(entry.model_id)
+                )
+
+    async def apply_model_concurrency_limit(
+        self, model_id: str, value: int | None = None
+    ) -> None:
+        """Apply one loaded model's request limit. None applies its settings."""
+        async with self._lock:
+            entry = self._entries.get(model_id)
+            if entry is not None:
+                self._apply_concurrency_limit(
+                    entry, value or self._concurrency_limit(model_id)
+                )
+
+    def _concurrency_limit(self, model_id: str) -> int:
+        limit = None
+        if self._settings_manager is not None:
+            settings = self._settings_manager.get_settings(model_id)
+            limit = settings.max_concurrent_requests
+        return limit or self._scheduler_config.max_num_seqs
+
+    @staticmethod
+    def _apply_concurrency_limit(entry: EngineEntry, value: int) -> None:
+        engine = entry.engine
+        if engine is None or getattr(
+            engine, "_prefill_memory_guard_managed_externally", False
+        ):
+            return
+        config = getattr(engine, "_scheduler_config", None)
+        if config is not None:
+            _set_concurrency_limits(config, value)
+        core = getattr(getattr(engine, "_engine", None), "engine", None)
+        scheduler = getattr(core, "scheduler", None)
+        if scheduler is None:
+            return
+        _set_concurrency_limits(scheduler.config, value)
+        executor = getattr(core, "_mlx_executor", None)
+        if executor is None:
+            return
+        with suppress(RuntimeError):
+            executor.submit(_set_decode_cap, scheduler, value)
 
     def discover_models(
         self,
@@ -1654,12 +1810,12 @@ class EnginePool:
         for model_id, info in discovered.items():
             existing = self._entries.get(model_id)
             if existing is not None and (
-                existing.engine is not None or existing.is_loading
+                existing.engine is not None
+                or existing.is_loading
+                or model_id in self._unloading_models
             ):
-                # Loaded or loading model: preserve runtime state, only
-                # update the pinned flag. Replacing an in-flight entry would
-                # orphan the engine the load attaches on completion (#2307).
                 existing.is_pinned = model_id in pinned_set
+                existing.profile_load_failures.clear()
             else:
                 # New or unloaded model: create fresh entry
                 self._entries[model_id] = EngineEntry(
@@ -1688,7 +1844,6 @@ class EnginePool:
             if model_id in pinned_set:
                 logger.info(f"Pinned model: {model_id}")
 
-        # Remove entries no longer discovered and neither loaded nor loading
         discovered_ids = set(discovered.keys())
         stale = [
             mid
@@ -1697,6 +1852,7 @@ class EnginePool:
             and self._entries[mid].source_type != "cluster"
             and self._entries[mid].engine is None
             and not self._entries[mid].is_loading
+            and mid not in self._unloading_models
         ]
         for mid in stale:
             del self._entries[mid]
@@ -1738,12 +1894,14 @@ class EnginePool:
 
     def apply_settings_overrides(
         self, settings_manager: ModelSettingsManager
-    ) -> None:
+    ) -> InitialSettingsResult:
         """Apply persisted settings to discovered entries.
 
         Applies model_type_override, then saves the recommended sampling
         settings of generation models that have no saved settings yet. A
         new checkpoint with Lightning MTP weights also starts with MTP on.
+        Returns the initial-settings result, including any models whose
+        settings could not be saved.
         """
         for model_id, entry in self._entries.items():
             settings = settings_manager.get_settings(model_id)
@@ -1766,13 +1924,16 @@ class EnginePool:
                 values["mtp_enabled"] = True
             if values:
                 initial[model_id] = values
-        try:
-            added = settings_manager.add_initial_settings(initial)
-        except OSError as e:
-            logger.warning(f"Could not save initial model settings: {e}")
-            return
-        for model_id in added:
+        result = settings_manager.add_initial_settings(initial)
+        for model_id in result.added:
             logger.info(f"Applied initial settings for {model_id}: {initial[model_id]}")
+        if result.pending:
+            logger.warning(
+                "Could not save initial model settings for %s: %s",
+                ", ".join(result.pending),
+                result.error,
+            )
+        return result
 
     @classmethod
     def _starts_with_lightning_mtp(cls, entry: EngineEntry) -> bool:
@@ -2017,10 +2178,27 @@ class EnginePool:
         entry.load_failure_message = None
         entry.load_failure_at = None
 
-    def _mark_load_failure(self, entry: EngineEntry, exc: BaseException) -> None:
+    def _mark_load_failure(
+        self, entry: EngineEntry, exc: BaseException, profile: tuple | None
+    ) -> str:
+        message = str(exc) or type(exc).__name__
+        if profile is not None:
+            entry.profile_load_failures[profile] = message
+            return message
         entry.load_failed = True
-        entry.load_failure_message = str(exc) or type(exc).__name__
+        entry.load_failure_message = message
         entry.load_failure_at = time.time()
+        return message
+
+    @staticmethod
+    def _mark_drafter_failure(
+        entry: EngineEntry, feature: str, drafter: str, exc: BaseException
+    ) -> None:
+        entry.drafter_error = (
+            f"{feature} is off because its draft model failed to load: "
+            f"{str(exc) or type(exc).__name__}"
+        )
+        logger.warning(f"{entry.model_id} (drafter={drafter}): {entry.drafter_error}")
 
     def _raise_if_model_path_missing_locked(
         self, model_id: str, entry: EngineEntry
@@ -2040,10 +2218,13 @@ class EnginePool:
         available = [mid for mid in self._entries if mid != model_id]
         raise ModelNotFoundError(model_id, available)
 
-    def _raise_if_load_failed(self, model_id: str, entry: EngineEntry) -> None:
-        if not entry.load_failed:
+    def _raise_if_load_failed(
+        self, model_id: str, entry: EngineEntry, profile: tuple | None = None
+    ) -> None:
+        detail = entry.profile_load_failures.get(profile)
+        if not entry.load_failed and detail is None:
             return
-        detail = entry.load_failure_message or "previous load attempt failed"
+        detail = detail or entry.load_failure_message or "previous load attempt failed"
         logger.warning(
             "Skipping load retry for '%s' after cached failure: %s",
             model_id,
@@ -2259,13 +2440,16 @@ class EnginePool:
         return candidates
 
     def splash_target(
-        self, model_id: str, model_settings: object | None
+        self,
+        model_id: str,
+        model_settings: object | None,
+        engine_type: str | None = None,
     ) -> tuple[SplashTarget | None, str]:
         """Whether Splash can serve ``model_id``, and with what; else why not."""
         entry = self._entries.get(model_id)
         if entry is None:
             return None, f"Model '{model_id}' not found"
-        if entry.engine_type not in ("batched", "vlm"):
+        if (engine_type or entry.engine_type) not in ("batched", "vlm"):
             return None, "Splash serves language models only"
         return resolve_splash_target(
             entry.model_path,
@@ -2317,8 +2501,9 @@ class EnginePool:
                 entry.model_path,
                 target.draft_path,
                 context,
-                settings.splash_kv_format,
+                target.kv_format_for(settings.splash_kv_format),
                 target.binary.version,
+                getattr(model_settings, "skip_vision_encoder", False),
             )
 
         context = self._splash_sizing_context(entry, model_settings, target)
@@ -2492,6 +2677,17 @@ class EnginePool:
             target.binary.version,
             target.binary.path,
         )
+        lora_adapter = getattr(model_settings, "lora_adapter", None)
+        if lora_adapter and not target.binary.accepts_lora:
+            raise ValueError(
+                f"The LoRA adapter of {entry.model_id} needs Splash 1.8.1 or "
+                f"later (installed: {target.binary.version})"
+            )
+        if lora_adapter and is_oqh_checkpoint(entry.model_path):
+            raise ValueError(
+                f"Splash does not support LoRA adapters on oQh weights "
+                f"({entry.model_id})"
+            )
         settings = get_global_settings()
         integrations = settings.integrations
         cfg = self._scheduler_config
@@ -2512,12 +2708,23 @@ class EnginePool:
         if requested_context:
             requested_context = min(requested_context, target.max_context)
         budget = self._splash_memory_budget(entry, model_settings, target)
-        if requested_context and budget < splash_memory_estimate(
-            entry.model_path,
-            target.draft_path,
-            requested_context,
-            integrations.splash_kv_format,
-            target.binary.version,
+        kv_format = target.kv_format_for(integrations.splash_kv_format)
+        language_only = getattr(model_settings, "skip_vision_encoder", False)
+        splash_decides = (
+            target.family in EXPERT_STREAM_FAMILIES and settings.logging.save_to_disk
+        )
+        if (
+            requested_context
+            and not splash_decides
+            and budget
+            < splash_memory_estimate(
+                entry.model_path,
+                target.draft_path,
+                requested_context,
+                kv_format,
+                target.binary.version,
+                language_only,
+            )
         ):
             # The budget cannot hold the explicit limit (the room under the
             # memory limit shrank, or splash_max_memory_gb is small), and
@@ -2545,11 +2752,15 @@ class EnginePool:
             model_id=entry.model_id,
             target=target,
             hub_dir=settings.base_path / "splash" / "hub",
-            log_dir=settings.logging.get_log_dir(settings.base_path) / "splash",
+            log_dir=(
+                settings.logging.get_log_dir(settings.base_path) / "splash"
+                if settings.logging.save_to_disk
+                else None
+            ),
             options=SplashOptions(
                 max_context=requested_context,
                 max_memory_bytes=budget,
-                kv_format=integrations.splash_kv_format,
+                kv_format=kv_format,
                 activations=integrations.splash_activations,
                 ane_prefill=integrations.splash_ane_prefill,
                 cache_disk_bytes=cache_disk_bytes,
@@ -2559,6 +2770,9 @@ class EnginePool:
                     (integrations.splash_sparse_kv_memory_gb or 0) * 1024**3
                 ),
                 strict_thinking=integrations.splash_strict_thinking,
+                exact_cached_states=integrations.splash_exact_cached_states,
+                language_only=language_only,
+                lora_adapter=lora_adapter,
             ),
         )
 
@@ -2598,6 +2812,9 @@ class EnginePool:
                     if a8_prefill_on(settings)
                     else None
                 ),
+                "activation_fp16": bool(
+                    getattr(settings, "activation_fp16_enabled", False)
+                ),
             },
         )
         return True
@@ -2617,6 +2834,20 @@ class EnginePool:
             raise ModelLoadingError(
                 model_id,
                 f"Model '{model_id}' loaded without a usable tokenizer.",
+            )
+
+    def _sync_shared_adapters(
+        self, model_id: str, engine: BatchedEngine, runtime_settings: object | None
+    ) -> None:
+        base = self._settings_manager.get_settings(model_id)
+        engine.lora_default = base.lora_adapter or None
+        settings = runtime_settings or base
+        reason = engine.lora_errors.get(settings.lora_adapter)
+        if reason:
+            raise ModelUnavailableError(
+                model_id,
+                f"LoRA adapter {settings.lora_adapter} could not be loaded: "
+                f"{reason}. Unload the model after fixing it.",
             )
 
     def _mark_pending_unload_locked(
@@ -2843,6 +3074,70 @@ class EnginePool:
             return True
         return bool(await reachable())
 
+    async def hold_requests(self) -> None:
+        """Make other tasks wait in get_engine() and let running requests finish.
+
+        Call release_held_requests() afterwards, also when this call fails or
+        is cancelled.
+
+        Raises:
+            EnginePoolError: If the pool shuts down while waiting
+        """
+        self._request_hold = (asyncio.current_task(), asyncio.Event())
+        while True:
+            async with self._lock:
+                busy = any(
+                    entry.is_loading or not self._entry_is_quiescent(entry)
+                    for entry in self._entries.values()
+                )
+            if self._shutting_down:
+                raise EnginePoolError("The server is shutting down")
+            if not busy:
+                return
+            await asyncio.sleep(0.1)
+
+    def release_held_requests(self) -> None:
+        """Let the requests stopped by hold_requests() continue."""
+        if self._request_hold is None:
+            return
+        _, released = self._request_hold
+        self._request_hold = None
+        released.set()
+
+    async def _wait_while_held(self, model_id: str) -> None:
+        while self._request_hold is not None:
+            owner, released = self._request_hold
+            if owner is asyncio.current_task():
+                return
+            if model_id not in self._entries:
+                raise ModelNotFoundError(model_id, list(self._entries.keys()))
+            request_task, wait_for_disconnect = client_disconnect_waiter.get() or (
+                None,
+                None,
+            )
+            if request_task is not asyncio.current_task():
+                await released.wait()
+            else:
+                release = asyncio.create_task(released.wait())
+                disconnect = asyncio.create_task(wait_for_disconnect())
+                try:
+                    done, _ = await asyncio.wait(
+                        (release, disconnect), return_when=asyncio.FIRST_COMPLETED
+                    )
+                finally:
+                    release.cancel()
+                    disconnect.cancel()
+                if disconnect in done:
+                    raise ModelLoadingError(
+                        model_id,
+                        f"Model '{model_id}' was not loaded: the client disconnected",
+                    )
+            if self._shutting_down:
+                raise ModelLoadingError(
+                    model_id,
+                    f"Model '{model_id}' was not loaded: the server is shutting down",
+                )
+
     def _acquire_loaded_engine(
         self, model_id, force_lm, lease, runtime_settings, reload_failed=False
     ):
@@ -2862,7 +3157,10 @@ class EnginePool:
             or (reload_failed and self._runtime_failed_engine(entry.engine))
         ):
             return None
-        expected = self._engine_runtime_signature(model_id, runtime_settings)
+        lora_adapters = self._lora_adapter_set(model_id, runtime_settings)
+        expected = self._engine_runtime_signature(
+            model_id, runtime_settings, lora_adapters
+        )
         if (
             expected is not None
             and entry.runtime_settings_signature is not None
@@ -2875,6 +3173,8 @@ class EnginePool:
         if draft and draft != entry.engine.specprefill_draft_path:
             return None
         self._validate_llm_engine_ready(model_id, entry.engine)
+        if lora_adapters:
+            self._sync_shared_adapters(model_id, entry.engine, runtime_settings)
         if entry.runtime_settings_signature is None:
             entry.runtime_settings_signature = expected
         entry.last_access = time.time()
@@ -2930,6 +3230,7 @@ class EnginePool:
             force_lm = False
         reload_failed = await self._reloadable_failed_engine(model_id)
         await self._check_splash_launcher(model_id, runtime_settings)
+        await self._wait_while_held(model_id)
         ready = self._acquire_loaded_engine(
             model_id, force_lm, _lease, runtime_settings, reload_failed
         )
@@ -2943,10 +3244,15 @@ class EnginePool:
                 raise ModelNotFoundError(model_id, list(self._entries.keys()))
             if entry.pending_unload_reason:
                 raise ModelBusyError(model_id, "start work while unload is pending")
+            lora_adapters = self._lora_adapter_set(model_id, runtime_settings)
             expected_signature = self._engine_runtime_signature(
                 model_id,
                 runtime_settings,
+                lora_adapters,
             )
+            profile = expected_signature if runtime_settings is not None else None
+            if profile in entry.profile_load_failures:
+                self._raise_if_load_failed(model_id, entry, profile)
             ngram_admission_ceiling = None
             model_type = (entry.config_model_type or "").replace("-", "_").lower()
             if is_qwen4_exp_model_type(model_type) or model_type == "deepseek_v41":
@@ -3013,6 +3319,10 @@ class EnginePool:
                     unloaded_for_admission = True
                 elif entry.engine is not None:
                     self._validate_llm_engine_ready(model_id, entry.engine)
+                    if lora_adapters:
+                        self._sync_shared_adapters(
+                            model_id, entry.engine, runtime_settings
+                        )
                     if draft and not attached:
                         await self._attach_specprefill_draft(entry, draft)
                     if entry.runtime_settings_signature is None:
@@ -3080,6 +3390,9 @@ class EnginePool:
             # in-process footprint, so report why Splash cannot serve first.
             self._selected_splash_target(entry, load_settings, entry.engine_type)
             self._uses_transformers(entry, load_settings, entry.engine_type)
+            await asyncio.to_thread(
+                self._mistral5_compaction_saving, entry, load_settings
+            )
             admission_size = self._entry_runtime_resident_size(
                 entry,
                 load_settings,
@@ -3100,6 +3413,7 @@ class EnginePool:
                 soft_target = self._admission_soft_target()
                 evict_target = min(soft_target, ceiling) if soft_target > 0 else ceiling
                 evicted_any = unloaded_for_admission
+                kept_turns_released = False
                 ceiling_rechecks = 0
                 while True:
                     # Consult the tracked accumulator alongside live memory:
@@ -3117,6 +3431,14 @@ class EnginePool:
                     projected = current + admission_size
                     if projected <= evict_target:
                         break
+                    if self._failed_load_reclaim_tasks:
+                        await asyncio.wait(self._failed_load_reclaim_tasks)
+                        continue
+                    if not kept_turns_released:
+                        kept_turns_released = True
+                        dropped = self._drop_engram_codes()
+                        if await self._release_kept_turn_caches(model_id) or dropped:
+                            continue
                     victim = self._find_lru_victim()
                     if victim is not None:
                         logger.info(
@@ -3251,6 +3573,8 @@ class EnginePool:
                 model_id,
                 force_lm=force_lm,
                 runtime_settings=runtime_load_settings,
+                lora_adapters=lora_adapters,
+                profile=profile,
             )
             self._latest_model_id = model_id
 
@@ -3261,6 +3585,10 @@ class EnginePool:
                 # does not reload the model merely because pressure recovered.
                 loaded.runtime_settings_signature = expected_signature
             self._validate_llm_engine_ready(model_id, loaded.engine)
+            if lora_adapters:
+                self._sync_shared_adapters(
+                    model_id, loaded.engine, runtime_settings
+                )
             if _lease:
                 loaded.in_use += 1
             return loaded.engine
@@ -3398,6 +3726,13 @@ class EnginePool:
         candidates.sort()  # Sort by last_access (oldest first)
         return candidates[0][1]
 
+    def single_model_swap_pending(self, model_id: str) -> bool:
+        return self.single_model_mode and any(
+            e.engine is not None and not e.is_pinned and self._entry_is_busy(e)
+            for mid, e in self._entries.items()
+            if mid != model_id
+        )
+
     async def _unload_idle_models_except(self, model_id: str) -> list[str]:
         unloaded = []
         while (victim := self._find_lru_victim(exclude_model_id=model_id)) is not None:
@@ -3459,6 +3794,7 @@ class EnginePool:
         evicted_any = False
         evicted_count = 0
         reclaim_attempted = False
+        codes_dropped = False
         slots_exhausted = False
         slots_freed = 0
         ane_release_attempted = False
@@ -3478,6 +3814,8 @@ class EnginePool:
                     action = "release_ane"
                 elif slots_freed:
                     action = "release_offload_slots"
+                elif codes_dropped:
+                    action = "drop_ngram_codes"
                 elif reclaim_attempted:
                     action = "reclaim_pool"
                 elif evicted_any:
@@ -3521,10 +3859,17 @@ class EnginePool:
                     return (
                         evicted_any
                         or reclaim_attempted
+                        or codes_dropped
                         or slots_freed > 0
                         or ane_release_attempted
                         or hot_cache_released
                     )
+
+                if not reclaim_attempted and await self._release_kept_turn_caches(
+                    request_id
+                ):
+                    reclaim_attempted = True
+                    continue
 
                 if not recurring and not reclaim_attempted and mx.get_cache_memory():
                     # Pooled buffers cost nothing to return, so they go first.
@@ -3532,6 +3877,10 @@ class EnginePool:
                     await self._reclaim_pooled_buffers_for_prefill(
                         exclude_model_id, request_id
                     )
+                    continue
+
+                if not codes_dropped and self._drop_engram_codes():
+                    codes_dropped = True
                     continue
 
                 if not slots_exhausted:
@@ -3765,6 +4114,30 @@ class EnginePool:
             )
         return freed
 
+    async def _release_kept_turn_caches(self, requester: str) -> bool:
+        holders = [
+            model_id
+            for model_id, entry in self._entries.items()
+            if not self._entry_has_active_requests(entry)
+            and getattr(
+                self._resolve_scheduler_from_engine(entry.engine),
+                "holds_kept_turn_cache",
+                False,
+            )
+            is True
+        ]
+        for model_id in holders:
+            logger.info(
+                "Releasing the kept turn cache of '%s' for '%s'", model_id, requester
+            )
+            await self._reclaim_pooled_buffers_for_prefill(model_id, requester)
+        return bool(holders)
+
+    def _drop_engram_codes(self) -> bool:
+        models = [getattr(e.engine, "_vlm_model", None) for e in self._entries.values()]
+        drops = [getattr(model, "drop_engram_codes", None) for model in models]
+        return any([drop() for drop in drops if drop is not None])
+
     async def _release_offload_slots_for_headroom(
         self, model_id: str, request_id: str, shortfall: int
     ) -> int:
@@ -3994,6 +4367,10 @@ class EnginePool:
             if entry.runtime_settle_size is not None
             else resident_size
         )
+        if entry.config_model_type == "deepseek_v41" and isinstance(
+            entry.engine, VLMBatchedEngine
+        ):
+            settle_size -= entry.engine._vlm_model.language_model.repacked_bytes
         pre_unload_active = 0 if external else mx.get_active_memory()
         pre_unload_footprint = 0 if external else get_phys_footprint()
 
@@ -4047,6 +4424,7 @@ class EnginePool:
         entry.engine = None
         entry.last_access = 0.0
         entry.actual_size = None
+        entry.drafter_error = None
         entry.abort_requested = False
         entry.pending_unload_reason = None
         entry.pending_unload_allow_pinned = False
@@ -4314,6 +4692,8 @@ class EnginePool:
         model_id: str,
         force_lm: bool = False,
         runtime_settings: object | None = None,
+        lora_adapters: list[str | None] | None = None,
+        profile: tuple | None = None,
     ) -> None:
         """
         Load an engine for the specified model.
@@ -4421,6 +4801,8 @@ class EnginePool:
                 # mlx: mx.get_active_memory() does not count PyTorch MPS buffers.
                 entry.runtime_settle_size = 0
             deployment = deployment if effective_type in _CLUSTER_ENGINE_TYPES else None
+            scheduler_config = copy.copy(self._scheduler_config)
+            _set_concurrency_limits(scheduler_config, self._concurrency_limit(model_id))
             # Decision models never decode, so speculative decoding settings
             # saved for the same checkpoint do not apply.
             if (
@@ -4512,7 +4894,7 @@ class EnginePool:
                     engine = TransformersLLMEngine(
                         model_name=entry.model_path,
                         trust_remote_code=trc,
-                        scheduler_config=self._scheduler_config,
+                        scheduler_config=scheduler_config,
                     )
                 elif effective_type == "embedding":
                     engine = EmbeddingEngine(
@@ -4543,26 +4925,32 @@ class EnginePool:
                     engine = VLMBatchedEngine(
                         model_name=entry.model_path,
                         trust_remote_code=trc,
-                        scheduler_config=self._scheduler_config,
+                        scheduler_config=scheduler_config,
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
+                        lora_adapters=lora_adapters,
                     )
                 elif entry.engine_type == "audio_stt":
-                    engine = STTEngine(model_name=entry.model_path)
+                    engine = STTEngine(
+                        model_name=entry.model_path,
+                        trust_remote_code=trc,
+                    )
                 elif entry.engine_type == "audio_tts":
                     engine = TTSEngine(model_name=entry.model_path)
                 elif entry.engine_type == "audio_sts":
                     engine = STSEngine(
                         model_name=entry.model_path,
                         config_model_type=entry.config_model_type,
+                        trust_remote_code=trc,
                     )
                 else:
                     engine = BatchedEngine(
                         model_name=entry.model_path,
                         trust_remote_code=trc,
-                        scheduler_config=self._scheduler_config,
+                        scheduler_config=scheduler_config,
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
+                        lora_adapters=lora_adapters,
                     )
 
             if isinstance(engine, SplashEngine):
@@ -4570,6 +4958,8 @@ class EnginePool:
             early_helper = hasattr(
                 type(engine), "prefill_helper"
             ) and self._start_prefill_helper_early(entry, model_settings)
+            if effective_type in ("batched", "vlm"):
+                maybe_set_recommended_wired_limit()
             try:
                 await self._start_engine(engine)
                 if isinstance(engine, SplashEngine):
@@ -4588,7 +4978,7 @@ class EnginePool:
                         f"{version}; turning off Use latest transformers in Settings "
                         "> Integrations and restarting the server may fix this"
                     ) from start_error
-                if hy4_engram_on_ssd or transformers:
+                if hy4_engram_on_ssd or transformers or deployment is not None:
                     raise
                 if force_lm and entry.engine_type == "vlm":
                     # force_lm created a BatchedEngine but mlx-lm can't
@@ -4602,6 +4992,8 @@ class EnginePool:
                         await engine.stop()
                     except Exception:
                         pass
+                    engine = None
+                    _clear_traceback_locals(start_error)
                     gc.collect()
                     loop = asyncio.get_running_loop()
                     await loop.run_in_executor(
@@ -4612,9 +5004,10 @@ class EnginePool:
                     engine = VLMBatchedEngine(
                         model_name=entry.model_path,
                         trust_remote_code=trc,
-                        scheduler_config=self._scheduler_config,
+                        scheduler_config=scheduler_config,
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
+                        lora_adapters=lora_adapters,
                     )
                     try:
                         await self._start_engine(engine)
@@ -4638,6 +5031,8 @@ class EnginePool:
                         await engine.stop()
                     except Exception:
                         pass
+                    engine = None
+                    _clear_traceback_locals(start_error)
                     gc.collect()
                     loop = asyncio.get_running_loop()
                     await loop.run_in_executor(
@@ -4648,9 +5043,10 @@ class EnginePool:
                     engine = BatchedEngine(
                         model_name=entry.model_path,
                         trust_remote_code=trc,
-                        scheduler_config=self._scheduler_config,
+                        scheduler_config=scheduler_config,
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
+                        lora_adapters=lora_adapters,
                     )
                     try:
                         await self._start_engine(engine)
@@ -4706,8 +5102,6 @@ class EnginePool:
             self._clear_load_failure(entry)
             self._ensure_gpu_keep_warm_task()
 
-            # Batched DFlash: load the block drafter and attach it to the
-            # Lightning MTP verify path. Fail-soft like the VLM MTP drafter.
             drafter_id = dflash_draft_for(model_settings, entry.model_path)
             if (
                 drafter_id
@@ -4745,12 +5139,8 @@ class EnginePool:
                         get_mlx_executor(), _load_dflash_sync
                     )
                 except Exception as e:
-                    logger.warning(
-                        f"DFlash drafter load raised for {model_id} "
-                        f"(drafter={drafter_id}): {e} -- toggle ignored"
-                    )
-                    drafter = None
-                if drafter is not None:
+                    self._mark_drafter_failure(entry, "DFlash", drafter_id, e)
+                else:
                     engine.set_dflash_drafter(drafter)
 
             # MiniMax M3.1 bundles its DSpark draft in dspark/; Lightning MTP
@@ -4776,9 +5166,8 @@ class EnginePool:
                             bool(fixed),
                         )
                     except Exception as e:
-                        logger.warning(
-                            f"MiniMax DSpark drafter load raised for {model_id}: "
-                            f"{e} -- Lightning MTP stays off"
+                        self._mark_drafter_failure(
+                            entry, "Lightning MTP", str(dspark_path), e
                         )
                     else:
                         engine.set_dflash_drafter(drafter)
@@ -4805,15 +5194,12 @@ class EnginePool:
                             bool(fixed),
                         )
                     except Exception as e:
-                        logger.warning(
-                            f"Inkling 2 DSpark drafter load raised for {model_id}: "
-                            f"{e} -- Lightning MTP stays off"
+                        self._mark_drafter_failure(
+                            entry, "Lightning MTP", str(draft_path), e
                         )
                     else:
                         engine.set_dflash_drafter(drafter)
 
-            # VLM MTP: load MTP drafter (gemma4_assistant or qwen3_5_mtp) and attach to engine.
-            # Fail-soft -- drafter load issues never block the target engine.
             if (
                 model_settings is not None
                 and getattr(model_settings, "vlm_mtp_enabled", False)
@@ -4835,19 +5221,10 @@ class EnginePool:
                         get_mlx_executor(), _load_drafter_sync
                     )
                 except Exception as e:
-                    logger.warning(
-                        f"VLM MTP drafter load raised for {model_id} "
-                        f"(drafter={drafter_id}): {e} -- toggle ignored"
-                    )
-                    drafter = None
-                if drafter is not None:
+                    self._mark_drafter_failure(entry, "VLM MTP", drafter_id, e)
+                else:
                     engine.set_vlm_mtp_drafter(drafter)
                     logger.info(f"VLM MTP enabled for {model_id}, drafter={drafter_id}")
-                else:
-                    logger.warning(
-                        f"VLM MTP toggle on for {model_id} but drafter "
-                        f"load failed; toggle ignored"
-                    )
 
             # Keep the requested construction variant as the reuse key. DFlash
             # and VLM MTP are fail-soft: either can leave a normal engine in
@@ -4855,8 +5232,9 @@ class EnginePool:
             # makes the next identical concurrent request attempt a reload and
             # fail with ModelBusyError before it reaches the scheduler (#2406).
             entry.runtime_settings_signature = self._engine_runtime_signature(
-                model_id, model_settings
+                model_id, model_settings, lora_adapters
             )
+            entry.profile_load_failures.pop(entry.runtime_settings_signature, None)
 
             # Propagate memory limit to new engine's scheduler
             if self._process_memory_enforcer is not None:
@@ -4923,6 +5301,15 @@ class EnginePool:
                 f"full model: {format_size(entry.estimated_size)}, "
                 f"total: {format_size(self._current_model_memory)})"
             )
+            code_scales = getattr(
+                getattr(engine, "_vlm_model", None), "code_engram_scales", None
+            )
+            enforcer = self._process_memory_enforcer
+            if code_scales is not None and enforcer is not None:
+                scheduler = self._resolve_engine_core_from_engine(engine).scheduler
+                used = mx.get_active_memory() + enforcer._cpu_footprint_bytes()
+                room = scheduler._memory_limit_bytes - used
+                code_scales(room - scheduler.full_chunk_bytes())
         except asyncio.CancelledError:
             if not load_completed:
                 self._schedule_failed_load_reclaim(model_id, pre_load_memory)
@@ -4958,14 +5345,14 @@ class EnginePool:
                     ),
                 ) from exc
             if not entry.abort_loading and not entry_detached:
-                self._mark_load_failure(entry, exc)
+                message = self._mark_load_failure(entry, exc, profile)
                 logger.exception(
                     "Model load failed for '%s'; caching failure until next discovery refresh",
                     model_id,
                 )
                 raise ModelUnavailableError(
                     model_id,
-                    f"Model '{model_id}' failed to load: {entry.load_failure_message}. "
+                    f"Model '{model_id}' failed to load: {message}. "
                     "Reload models after fixing the files to retry.",
                 ) from exc
             raise
@@ -5016,6 +5403,7 @@ class EnginePool:
     async def shutdown(self) -> None:
         """Shutdown all engines gracefully."""
         self._shutting_down = True
+        self.release_held_requests()
         await self._stop_gpu_keep_warm()
         reclaim_tasks = tuple(self._failed_load_reclaim_tasks)
         for task in reclaim_tasks:
@@ -5065,6 +5453,7 @@ class EnginePool:
                     "loading_started_at": e.loading_started_at,
                     "estimated_size": e.estimated_size,
                     "resident_estimated_size": self._entry_resident_size(e),
+                    "text_only_size": e.text_only_size,
                     "distributed": deployment is not None,
                     "cluster": (
                         self._cluster_status_payload(deployment)
@@ -5092,6 +5481,7 @@ class EnginePool:
                     "model_format": e.model_format,
                     "source_path": e.source_path,
                     "last_access": e.last_access if e.last_access > 0 else None,
+                    "drafter_error": e.drafter_error,
                 }
             )
         return {

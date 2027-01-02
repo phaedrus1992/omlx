@@ -94,6 +94,15 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertEqual(settings["turboquant_kv_enabled"]?.value as? Bool, true)
     }
 
+    func testMtpDepthOptionCatalogKeepsPlaceholderAcrossLocales() throws {
+        for language in ["en", "de", "it", "ru", "zh-Hans", "ja", "ko", "zh-Hant"] {
+            let bundle = try XCTUnwrap(Bundle(url: XCTUnwrap(Bundle.main.url(forResource: language, withExtension: "lproj"))))
+            let template = NSLocalizedString("settings.acceleration.mtp.depth.option",
+                                             bundle: bundle, value: "__missing__", comment: "")
+            XCTAssertTrue(template.contains("%lld"), language)
+        }
+    }
+
     func testLightningMtpAdaptiveMaxDepthInWorkingProfile() throws {
         let vm = ModelSettingsScreenVM()
         vm.mtpEnabled = true
@@ -363,11 +372,12 @@ final class ModelSettingsScreenVMTests: XCTestCase {
 
     func testApplyingQwenAneTunerResultStagesWorkingProfile() {
         let vm = ModelSettingsScreenVM()
+        vm.modelID = "qwen"
         vm.aneTuningStatus = ANETuningStatusResponse(
             tuningId: "tune-1",
             modelId: "qwen",
-            status: "complete",
-            phase: "complete",
+            status: "completed",
+            phase: "completed",
             message: "Done",
             current: 1,
             total: 1,
@@ -410,6 +420,58 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertEqual(vm.qwen35AnePrefillGdnFraction, "0.527")
     }
 
+    func testTuningAutomaticallyStagesTheMeasuredSplit() async {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RejectingSettingsURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let client = OMLXClient(host: "127.0.0.1", port: 18160, session: session)
+        let vm = ModelSettingsScreenVM()
+        vm.modelID = "qwen"
+        vm.qwen35AnePrefillEnabled = true
+
+        await vm.startANETuning(client: client)
+
+        XCTAssertEqual(vm.qwen35AnePrefillFraction, "0.88")
+        XCTAssertTrue(vm.qwen35AnePrefillCausalPipeline)
+        XCTAssertTrue(vm.profileDirty)
+    }
+
+    func testInterruptedOrStaleTuningCannotDisableANE() throws {
+        let vm = ModelSettingsScreenVM()
+        vm.modelID = "qwen"
+        vm.qwen35AnePrefillEnabled = true
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        for (status, model, enabled) in [("error", "qwen", true), ("completed", "other", true), ("completed", "qwen", false)] {
+            let data = Data("""
+            {"tuning_id":"run","model_id":"\(model)","status":"\(status)","phase":"done",
+             "message":"Done","current":1,"total":1,"results":[],
+             "recommendation":{"enabled":false,"gdn_enabled":false,"processing_tps":400,"sequence_length":2048}}
+            """.utf8)
+            vm.aneTuningStatus = try decoder.decode(ANETuningStatusResponse.self, from: data)
+            vm.applyANETuningRecommendation()
+            XCTAssertEqual(vm.qwen35AnePrefillEnabled, enabled)
+        }
+    }
+
+    func testTuneKeepsTheReasonUnsavedEditsBlockIt() async {
+        let vm = ModelSettingsScreenVM()
+        vm.autoSaveDelay = .zero
+        let client = OMLXClient(host: "127.0.0.1", port: 9)
+        await vm.load(modelID: "qwen", client: client)
+        vm.resetWorkingBaseline()
+        vm.temperature = "-1"
+        vm.refreshProfileDirty()
+        await vm.waitForAutoSave()
+        let invalid = vm.lastError
+        XCTAssertNotNil(invalid)
+
+        await vm.startANETuning(client: client)
+
+        XCTAssertEqual(vm.lastError, invalid)
+    }
+
     func testK2AnePresetsKeepOneThirdAndExistingValues() {
         let vm = ModelSettingsScreenVM()
         vm.model = makeModel(id: "mova", configModelType: "k2_horizon")
@@ -438,6 +500,7 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         let data = Data(#"{"tuning_id":"k2","model_id":"mova","status":"completed","phase":"completed","message":"Done","current":1,"total":1,"results":[],"recommendation":{"backend":"k2","enabled":true,"mlp_fraction":0.3333333333333333,"shared_fraction":1,"gdn_enabled":false,"processing_tps":100,"speedup_percent":4,"sequence_length":2048}}"#.utf8)
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
+        vm.modelID = "mova"
         vm.aneTuningStatus = try decoder.decode(ANETuningStatusResponse.self, from: data)
         XCTAssertEqual(vm.aneTuningStatus?.recommendation?.processingTps, 100)
         XCTAssertEqual(vm.aneTuningStatus?.recommendation?.speedupPercent, 4)
@@ -474,11 +537,13 @@ final class ModelSettingsScreenVMTests: XCTestCase {
     func testA8PrefillModelGateCoversExactFamilies() {
         let vm = ModelSettingsScreenVM()
         for type in ["qwen3_5", "qwen3_5_moe", "qwen3_6", "qwen3_8", "qwen4_exp", "Qwen4-Exp", "qwen4_moe",
-                     "deepseek_v41", "minimax_m3", "minimax_m3_vl"] {
+                     "deepseek_v41", "minimax_m3", "minimax_m3_vl", "muse_glimmer", "Muse-Glimmer",
+                     "mistral_large5", "Mistral-Large5"] {
             vm.model = makeModel(id: "m", configModelType: type)
             XCTAssertTrue(vm.isA8PrefillModel, type)
         }
-        for type in ["qwen4", "qwen4_exp_x", "qwen3", "llama", "k2_horizon", "deepseek_v4", "minimax_m2"] {
+        for type in ["qwen4", "qwen4_exp_x", "qwen3", "llama", "k2_horizon", "deepseek_v4", "minimax_m2",
+                     "muse_spark", "mistral"] {
             vm.model = makeModel(id: "m", configModelType: type)
             XCTAssertFalse(vm.isA8PrefillModel, type)
         }
@@ -743,6 +808,16 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         let summary = vm.summary(for: .acceleration)
         vm.externalEngine = "splash"
         XCTAssertNotEqual(vm.summary(for: .acceleration), summary)
+
+        vm.turboquantKvEnabled = true
+        vm.skipVisionEncoder = true
+        XCTAssertTrue(vm.isUnused(.memory))
+        vm.model?.externalEngines = [
+            ExternalEngineOption(id: "splash", label: "Splash", compatible: true,
+                                 reason: nil, visionEncoderBytes: 300)
+        ]
+        XCTAssertFalse(vm.isUnused(.memory))
+        XCTAssertEqual(vm.enabledFeatures(on: .memory).count, 1)
     }
 
     func testSavingEmptyAliasAndModelTypeSendsExplicitClears() async {
@@ -756,8 +831,13 @@ final class ModelSettingsScreenVMTests: XCTestCase {
 
         await vm.save(.alias, client: client)
         await vm.save(.modelType, client: client)
+        await vm.save(.maxConcurrentRequests, client: client)
 
         XCTAssertNil(vm.lastError)
+
+        vm.maxConcurrentRequests = "0"
+        await vm.save(.maxConcurrentRequests, client: client)
+        XCTAssertNotNil(vm.lastError)
     }
 
     func testRejectedAutoSaveRestoresTheStoredValues() async {
@@ -782,6 +862,30 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertFalse(vm.dflashEnabled)
         XCTAssertFalse(vm.profileDirty)
         XCTAssertTrue(vm.lastError?.contains("cannot both be enabled") == true)
+    }
+
+    func testCancelledLaterLoadKeepsTheEarlierLoad() async {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RejectingSettingsURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let client = OMLXClient(host: "127.0.0.1", port: 18160, session: session)
+        let vm = ModelSettingsScreenVM()
+
+        let shown = Task { await vm.load(modelID: "m", client: client) }
+        await Task.yield()
+        let dismissed = Task { await vm.load(modelID: "m", client: client) }
+        dismissed.cancel()
+        await dismissed.value
+        await shown.value
+
+        XCTAssertEqual(vm.model?.id, "m")
+        XCTAssertNil(vm.lastError)
+
+        let late = Task { await vm.load(modelID: "m", client: client) }
+        late.cancel()
+        await late.value
+        XCTAssertNil(vm.lastError)
     }
 
     func testLightningMtpAndDflashLockEachOther() {
@@ -891,6 +995,23 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertEqual(object?["deepseek_v41_ced_prefill_enabled"] as? Bool, true)
     }
 
+    func testHy4SsdNgramOffloadLoadsAndSaves() async {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RejectingSettingsURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let client = OMLXClient(host: "127.0.0.1", port: 18160, session: session)
+        let vm = ModelSettingsScreenVM()
+
+        await vm.load(modelID: "hy4", client: client)
+        XCTAssertTrue(vm.ssdNgramOffloadSupported)
+        XCTAssertTrue(vm.ssdNgramOffload)
+
+        vm.ssdNgramOffload = false
+        await vm.save(.ssdNgramOffload, client: client)
+        XCTAssertNil(vm.lastError)
+    }
+
     func testUndoingAnEditClearsTheUnsavedState() {
         let vm = ModelSettingsScreenVM()
         vm.resetWorkingBaseline()
@@ -940,6 +1061,17 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertEqual(
             vm.workingSettingsBody()[ProfileSettingsKey.loraAdapter]?.value as? String,
             "/elsewhere/adapter"
+        )
+    }
+
+    func testClearedLoRAAdapterIsSerializedAsNullInProfiles() {
+        let vm = ModelSettingsScreenVM()
+        vm.model = makeModel(id: "m", configModelType: "qwen3_5")
+        XCTAssertTrue(vm.currentSettingsDict()[ProfileSettingsKey.loraAdapter]?.value is NSNull)
+        vm.loraAdapter = "/models/fits"
+        XCTAssertEqual(
+            vm.currentSettingsDict()[ProfileSettingsKey.loraAdapter]?.value as? String,
+            "/models/fits"
         )
     }
 
@@ -1084,8 +1216,8 @@ private final class RejectingSettingsURLProtocol: URLProtocol, @unchecked Sendab
             let body: Data
             switch path {
             case "/admin/api/models":
-                body = Data(#"{"models":[{"id":"m","loaded":false,"is_loading":false,"estimated_size":0,"config_model_type":"qwen3_5","settings":{"mtp_enabled":true}}]}"#.utf8)
-            case "/admin/api/models/m/profiles":
+                body = Data(#"{"models":[{"id":"m","loaded":false,"is_loading":false,"estimated_size":0,"config_model_type":"qwen3_5","settings":{"mtp_enabled":true}},{"id":"hy4","loaded":false,"is_loading":false,"estimated_size":0,"config_model_type":"hy_v4_flash","hy4_engram_ssd_offload_supported":true,"settings":{"hy4_engram_ssd_offload":true}}]}"#.utf8)
+            case "/admin/api/models/m/profiles", "/admin/api/models/hy4/profiles":
                 body = Data(#"{"profiles":[]}"#.utf8)
             case "/admin/api/profile-templates":
                 body = Data(#"{"templates":[]}"#.utf8)
@@ -1093,12 +1225,28 @@ private final class RejectingSettingsURLProtocol: URLProtocol, @unchecked Sendab
                 body = try Data(contentsOf: URL(fileURLWithPath: #filePath)
                     .deletingLastPathComponent()
                     .appendingPathComponent("Fixtures/global-settings.json"))
+            case "/admin/api/bench/ane-tune/start":
+                body = Data(#"{"tuning_id":"run","status":"started","total":1}"#.utf8)
+            case "/admin/api/bench/ane-tune/run/results":
+                body = Data("""
+                {"tuning_id":"run","model_id":"qwen","status":"completed","phase":"completed",
+                 "message":"Done","current":1,"total":1,"results":[],
+                 "recommendation":{"enabled":true,"gdn_enabled":true,"causal_pipeline":true,
+                 "mlp_fraction":0.88,"processing_tps":760,"sequence_length":2048}}
+                """.utf8)
             case "/admin/api/models/clear/settings":
                 let stream = try XCTUnwrap(request.httpBodyStream)
                 stream.open()
                 defer { stream.close() }
                 let settings = try XCTUnwrap(JSONSerialization.jsonObject(with: stream) as? [String: Any])
                 XCTAssertTrue(!settings.isEmpty && settings.values.allSatisfy { $0 is NSNull })
+                body = Data(#"{"status":"ok"}"#.utf8)
+            case "/admin/api/models/hy4/settings":
+                let stream = try XCTUnwrap(request.httpBodyStream)
+                stream.open()
+                defer { stream.close() }
+                let settings = try XCTUnwrap(JSONSerialization.jsonObject(with: stream) as? [String: Any])
+                XCTAssertEqual(settings as? [String: Bool], ["hy4_engram_ssd_offload": false])
                 body = Data(#"{"status":"ok"}"#.utf8)
             case "/admin/api/models/m/settings":
                 status = 400

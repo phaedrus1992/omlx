@@ -24,6 +24,9 @@ import pytest
 
 from omlx.api.grammar import GRAMMAR_CACHE_LIMIT_BYTES
 from omlx.engine.base import BaseEngine, BaseNonStreamingEngine, GenerationOutput
+from omlx.engine.batched import BatchedEngine
+from omlx.model_settings import ModelSettings
+from omlx.patches.ernie5_5.processing import TokenizedPrompt
 
 
 class FakeStreamingCore:
@@ -311,6 +314,7 @@ class TestBatchedEngineInitialization:
         engine._engine.stop = AsyncMock()
         engine._engine.engine = inner_engine
         engine._model = object()
+        engine._lora_switch = object()
         engine._tokenizer = object()
         engine._prefix_tokens = object()
         engine._grammar_compiler = object()
@@ -321,6 +325,7 @@ class TestBatchedEngineInitialization:
 
         assert engine._engine is None
         assert engine._model is None
+        assert engine._lora_switch is None
         assert engine._tokenizer is None
         assert engine._prefix_tokens is None
         assert engine._grammar_compiler is None
@@ -1190,6 +1195,18 @@ class TestBatchedEngineSpecPrefillForwarding:
         await engine.chat(messages[1:])
         assert "system_prefix_ids" not in engine._engine.generate.call_args.kwargs
 
+    def test_system_prefix_ids_keep_the_renderer_token_ids(self):
+        engine = BatchedEngine(model_name="test-model")
+        engine._tokenizer = MagicMock()
+        engine._tokenizer.encode.side_effect = lambda text: [1, *map(ord, text)]
+        engine._apply_chat_template = lambda msgs, *args, **kwargs: TokenizedPrompt(
+            f"<s>sys{msgs[-1]['content']}", [1, 7, 8, ord(msgs[-1]["content"])]
+        )
+        messages = [{"role": "system", "content": "sys"}]
+
+        assert engine._system_prefix_ids(messages, None, None) is None
+        assert engine._system_prefix_ids(messages, None, None) == [1, 7, 8]
+
 
 class _TemplateTokenizer:
     """Renders a readable prompt and encodes one id per character."""
@@ -1452,15 +1469,18 @@ class TestBatchedEngineMoeOffloadWiring:
 class TestBatchedEngineToolParserRepair:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "template, expected",
+        "template, expected, model_type",
         [
-            ("'<tool_call><function=' ~ tool_call.name ~ '>'", "qwen3_coder"),
+            ("'<tool_call><function=' ~ tool_call.name ~ '>'", "qwen3_coder", "mimo"),
             # Other stale labels keep their API parser at load.
-            ("<tool_call>\n<function=", "json_tools"),
+            ("<tool_call>\n<function=", "json_tools", "qwen3"),
+            ("<atem:function_calls>", "json_tools", "muse_glimmer"),
         ],
-        ids=["mimo", "other-stale-label"],
+        ids=["mimo", "other-stale-label", "muse"],
     )
-    async def test_api_tokenizer_repair_is_limited_to_mimo(self, template, expected):
+    async def test_api_tokenizer_repair_is_limited_to_mimo(
+        self, template, expected, model_type
+    ):
         """The scheduler repairs only its deep copy, so the engine tokenizer
         that API tool parsing reads is repaired at load for MiMo (#4933)."""
         from mlx_lm.tokenizer_utils import TokenizerWrapper
@@ -1488,7 +1508,10 @@ class TestBatchedEngineToolParserRepair:
             patch("omlx.utils.model_loading.maybe_apply_pre_load_patches"),
             patch(
                 "omlx.utils.model_loading.maybe_load_custom_quantization",
-                return_value=(object(), SimpleNamespace(tokenizer=tokenizer)),
+                return_value=(
+                    SimpleNamespace(args=SimpleNamespace(model_type=model_type)),
+                    SimpleNamespace(tokenizer=tokenizer),
+                ),
             ),
             patch(
                 "omlx.utils.model_loading.apply_post_load_transforms",
@@ -1501,6 +1524,7 @@ class TestBatchedEngineToolParserRepair:
 
         assert engine.tokenizer is tokenizer
         assert tokenizer.tool_parser.__module__ == f"mlx_lm.tool_parsers.{expected}"
+        assert tokenizer.has_tool_calling is (model_type != "muse_glimmer")
 
 
 class TestGrammarCompilerLazyInit:
@@ -1558,3 +1582,39 @@ class TestGrammarCompilerLazyInit:
             "stop_token_ids": stop_tokens,
             "cache_limit_bytes": limit,
         }
+
+
+class TestBatchedEngineA8ModelGuard:
+    @pytest.mark.asyncio
+    async def test_skips_oq_a8_patch_for_unsupported_model_type(self):
+        engine = BatchedEngine(
+            model_name="test-model",
+            model_settings=ModelSettings(a8_prefill_enabled=True),
+        )
+        model = SimpleNamespace(config={"model_type": "hy_v4_flash"})
+        with (
+            patch("omlx.engine.batched.get_tokenizer_config", return_value={}),
+            patch("omlx.utils.model_loading.maybe_apply_pre_load_patches"),
+            patch(
+                "omlx.utils.model_loading.maybe_load_custom_quantization",
+                return_value=(model, object()),
+            ),
+            patch(
+                "omlx.utils.model_loading.apply_post_load_transforms",
+                return_value=model,
+            ),
+            patch("omlx.patches.sdpa256_attention.apply_sdpa256_attention_patch"),
+            patch(
+                "omlx.patches.qwen35_fa256_attention.apply_qwen35_fa256_attention_patch"
+            ),
+            patch("omlx.patches.qwen35_oq_a8.apply_qwen35_oq_a8_patch") as apply_a8,
+            patch(
+                "omlx.engine.batched.ane_prefill_backend",
+                side_effect=InterruptedError,
+            ),
+            patch("omlx.engine_core.get_mlx_executor", return_value=None),
+            pytest.raises(InterruptedError),
+        ):
+            await engine.start()
+
+        apply_a8.assert_not_called()

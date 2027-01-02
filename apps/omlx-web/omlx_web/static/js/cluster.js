@@ -1846,6 +1846,7 @@ function clusterWizard() {
             return rows.map((row) => {
                 let detail = row.detail || '';
                 let label = t('row_' + row.key);
+                let status = row.status;
                 if (['ssh', 'control'].includes(row.key) && row.status === 'pass') {
                     detail = t(row.key + '_ok').replace('{target}', row.detail);
                 } else if (row.key === 'link') {
@@ -1865,7 +1866,10 @@ function clusterWizard() {
                 } else if (row.key === 'version' && helper) {
                     // The helper has its own version; an error text stays as is.
                     label = t('row_version_helper');
-                    if (row.families) {
+                    if (row.status === 'warn') {
+                        status = 'update';
+                        detail = t('version_update_helper');
+                    } else if (row.families) {
                         detail = t(row.status === 'fail' ? 'version_mismatch_helper' : 'version_ok_helper')
                             .replace('{version}', row.detail || '?');
                     }
@@ -1889,7 +1893,7 @@ function clusterWizard() {
                 }
                 return {
                     key: row.key,
-                    status: row.status,
+                    status,
                     label,
                     detail,
                     fix: row.fix || '',
@@ -3850,11 +3854,11 @@ function clusterWizard() {
 
         toastTone(type) {
             return {
-                success: 'border-green-200 bg-green-50 text-green-800',
-                error: 'border-red-200 bg-red-50 text-red-800',
-                warning: 'border-amber-200 bg-amber-50 text-amber-800',
-                info: 'border-neutral-200 bg-white text-neutral-800',
-            }[type] || 'border-neutral-200 bg-white text-neutral-800';
+                success: 'border-green-200 bg-green-50 text-green-700',
+                error: 'border-red-200 bg-red-50 text-red-700',
+                warning: 'border-amber-200 bg-amber-50 text-amber-700',
+                info: 'border-neutral-200 bg-white text-neutral-900',
+            }[type] || 'border-neutral-200 bg-white text-neutral-900';
         },
 
         toastIcon(type) {

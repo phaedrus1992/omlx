@@ -147,6 +147,7 @@ class CompressedIndexer(nn.Module):
         b, length, _ = x.shape
         start, left = cache_layout(cache, b)
         slots = start + mx.arange(length)[None] - left[:, None]
+        q = self.query_projection(qr).reshape(b, length, self.n_heads, self.head_dim)
         tokens = self.token_key_norm(self.token_key_projection(x)).astype(x.dtype)
         pooled = self._encode(tokens, cache, start, slots, positions)
         if cache is not None:
@@ -160,8 +161,7 @@ class CompressedIndexer(nn.Module):
         valid = ends < total
         groups = mx.take_along_axis(
             pooled, mx.minimum(ends, total - 1)[..., None], axis=1
-        ).astype(mx.float32)
-        q = self.query_projection(qr).reshape(b, length, self.n_heads, self.head_dim)
+        )
         q = rotate(
             self.rope,
             q.swapaxes(1, 2),
@@ -182,7 +182,7 @@ class CompressedIndexer(nn.Module):
             return indices[:, None].astype(mx.int32)
         q = q.astype(mx.float32)
         w = w.swapaxes(-1, -2)[..., None]
-        keys_t = groups[:, None].swapaxes(-1, -2)
+        keys_t = groups.astype(mx.float32)[:, None].swapaxes(-1, -2)
         if (
             verify_dispatch.eligible(length)
             and b == 1
@@ -231,6 +231,8 @@ class CompressedIndexer(nn.Module):
         if keep + 1 not in indexing.NATIVE_TOPK or groups.shape[1] < keep + 1:
             return None
         scores = indexing.scores(q, groups[:, None], w, causal=False)
+        if scores is None:
+            scores = indexing.decode_batch_scores(q, groups[:, None], w)
         if scores is None:
             return None
         count = groups.shape[1]
@@ -366,7 +368,7 @@ class Engram(nn.Module):
     def __call__(self, streams: mx.array, ngrams: mx.array, keep: mx.array) -> mx.array:
         dtype = streams.dtype
         rows = self.hash_rows(ngrams)
-        if streams.shape[0] == 1 and verify_dispatch.short_gpu_verify(streams.shape[1]):
+        if streams.shape[0] == 1 and verify_dispatch.eligible(streams.shape[1]):
             table = self.multi_head_embedding.embedding
             if isinstance(table, DiskEngramEmbedding) and table._resident is None:
                 # Submit the IDs first so the host can read them as soon as

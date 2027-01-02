@@ -99,6 +99,10 @@ final class QuantizationScreenVM {
         models.first(where: { $0.path == selectedModelPath })?.hasMtpHeads ?? false
     }
 
+    var selectedHasBundledDspark: Bool {
+        models.first(where: { $0.path == selectedModelPath })?.hasBundledDspark ?? false
+    }
+
     var selectedHasEngram: Bool {
         Self.ngramTableModelTypes.contains(selectedModelTypeNormalized)
     }
@@ -116,7 +120,7 @@ final class QuantizationScreenVM {
     }
 
     private static let ngramTableModelTypes: Set<String> = [
-        "deepseek_v41", "qwen4_exp", "qwen4_moe",
+        "deepseek_v41", "qwen4_exp", "qwen4_moe", "agnes_pro", "agnes_moe",
     ]
 
     /// Estimate strip — memory pill. Mirrors `oqEstimatedMemory` in JS:
