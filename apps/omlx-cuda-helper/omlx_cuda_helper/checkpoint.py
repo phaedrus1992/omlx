@@ -9,14 +9,24 @@ from __future__ import annotations
 
 import json
 import math
+import mmap
+import os
 import re
 import struct
+import tempfile
+import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 _LAYER = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+_FLOAT_BYTES = {"BF16": 2, "F16": 2, "F32": 4}
+READ_BYTES = 8 << 20
+READ_THREADS = 4
+UPLOAD_BUFFERS = 2
+_PROBE_SECONDS = 0.5
 
 
 @dataclass(frozen=True)
@@ -25,6 +35,7 @@ class Tensor:
     dtype: str
     shape: tuple[int, ...]
     nbytes: int
+    offset: int
 
 
 def weight_files(model_dir: str | Path) -> list[str]:
@@ -51,7 +62,11 @@ def tensors(model_dir: str | Path) -> dict[str, Tensor]:
             if key != "__metadata__":
                 start, end = spec["data_offsets"]
                 found[key] = Tensor(
-                    name, spec["dtype"], tuple(spec["shape"]), end - start
+                    name,
+                    spec["dtype"],
+                    tuple(spec["shape"]),
+                    end - start,
+                    8 + length + start,
                 )
     return found
 
@@ -79,6 +94,58 @@ def memory_plan(
     return shared, [per_layer.get(i, 0) for i in range(count)]
 
 
+def open_direct(path: str | Path) -> int:
+    """A file descriptor whose reads skip the page cache. Offsets, sizes and
+    memory of its reads are whole pages."""
+    return os.open(path, os.O_RDONLY | os.O_DIRECT)
+
+
+def direct_read_error(folder: Path) -> OSError | None:
+    """Why a new file in the folder cannot be read without the page cache."""
+    try:
+        with tempfile.NamedTemporaryFile(dir=folder) as file:
+            os.close(open_direct(file.name))
+    except OSError as error:
+        return error
+    return None
+
+
+def read_direct(fd: int, offset: int, target: memoryview, needed: int) -> None:
+    """Fill ``target`` from ``offset`` on; the file may end after ``needed``
+    bytes of it."""
+    got = 0
+    while got < needed:
+        count = os.preadv(fd, [target[got:]], offset + got)
+        if not count:
+            raise OSError(f"the file ends at {offset + got}")
+        got += count
+
+
+def read_rate(model_dir: str | Path) -> float:
+    """Bytes per second the disk delivers for the files of the checkpoint."""
+    root = Path(model_dir)
+    paths = [root / name for name in weight_files(root) if (root / name).exists()]
+    largest = max(paths, key=os.path.getsize)
+    fd, pieces = open_direct(largest), os.path.getsize(largest) // READ_BYTES
+    began = time.perf_counter()
+
+    def read(first: int) -> int:
+        target, done = memoryview(mmap.mmap(-1, READ_BYTES)), 0
+        for piece in range(first, pieces, READ_THREADS):
+            read_direct(fd, piece * READ_BYTES, target, READ_BYTES)
+            done += READ_BYTES
+            if time.perf_counter() - began > _PROBE_SECONDS:
+                break
+        return done
+
+    try:
+        with ThreadPoolExecutor(READ_THREADS) as pool:
+            done = sum(pool.map(read, range(READ_THREADS)))
+    finally:
+        os.close(fd)
+    return done / (time.perf_counter() - began)
+
+
 def load_config(model_dir: str | Path) -> dict[str, Any]:
     return json.loads((Path(model_dir) / "config.json").read_text())
 
@@ -96,6 +163,35 @@ def quantization(config: dict[str, Any], module: str) -> dict[str, Any] | None:
     if isinstance(override, dict):
         return override
     return {k: v for k, v in quant.items() if not isinstance(v, dict)}
+
+
+def unpacked_plan(
+    model_dir: str | Path, resident: Callable[[str], bool], packed: tuple[str, ...]
+) -> tuple[int, list[int]]:
+    """``memory_plan`` of a stage that unpacks its quantized linears at load,
+    except the tensors with a part of ``packed`` in their name."""
+    found, config = tensors(model_dir), load_config(model_dir)
+
+    def unpacked_bytes(name: str) -> int | None:
+        stem, _, leaf = name.rpartition(".")
+        scales = found.get(f"{stem}.scales")
+        if scales is None or any(mark in name for mark in packed):
+            return None
+        if leaf != "weight":
+            return 0
+        bits = (quantization(config, stem) or {}).get("bits", 4)
+        weights = found[name].nbytes * 8 // bits
+        return weights * _FLOAT_BYTES.get(scales.dtype, 4)
+
+    def loaded(name: str) -> bool:
+        return resident(name) and unpacked_bytes(name) != 0
+
+    shared, per_layer = memory_plan(model_dir, loaded)
+    for name in found:
+        size = unpacked_bytes(name) if resident(name) else None
+        if size:
+            per_layer[layer_of(name)] += size - found[name].nbytes
+    return shared, per_layer
 
 
 def packable(quant: dict[str, Any] | None) -> bool:

@@ -56,8 +56,11 @@ AFFINE_GROUP_SIZE = 128
 # others replace linears with MLX's sharded layer types, which oQh has none of.
 TENSOR_PARALLEL_TYPES = frozenset({"glm5_next", "deepseek_v41"})
 TRELLIS_VERSION = 2
+TRELLIS_HUB_TAG = "oqh-trellis"
 TRELLIS_TYPES = frozenset(
     {
+        "bailing_moe_v3_vl",
+        "flint",
         "qwen3_5",
         "qwen3_5_moe",
         "qwen3_5_text",
@@ -69,8 +72,13 @@ TRELLIS_TYPES = frozenset(
         "hy_v4_vl",
         "hy_v4_flash",
         "ernie5_5_moe",
+        "inkling2_loop",
+        "lfm3",
+        "mistral_large5",
+        "muse_glimmer",
     }
 )
+A8_TYPES = frozenset({"deepseek_v41", "muse_glimmer", "qwen3_5", "qwen3_5_text"})
 
 
 def block_for(in_dim: int, row_parallel: bool = False) -> int:
@@ -125,6 +133,13 @@ def is_unfinished_build(output) -> bool:
     return not (output / "config.json").exists() and any(
         output.glob("model-*-of-PLACEHOLDER.safetensors")
     )
+
+
+def reads_a8(model_path, model_type) -> bool:
+    """Whether A8 prefill has kernels for a checkpoint's weights: affine ones and
+    the trellis layers of the ``A8_TYPES`` families."""
+    version = checkpoint_version(model_path)
+    return version is None or (version == TRELLIS_VERSION and model_type in A8_TYPES)
 
 
 def is_oqh_checkpoint(model_path) -> bool:

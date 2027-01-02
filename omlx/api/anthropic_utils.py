@@ -24,7 +24,7 @@ from .anthropic_models import (
     SystemContent,
 )
 from .openai_models import ToolCall
-from .utils import _strip_client_budget_markers
+from .utils import _TOOL_IMAGES_KEY, _strip_client_budget_markers
 
 _PRESERVE_ROLE_BOUNDARY = "_preserve_role_boundary"
 logger = logging.getLogger(__name__)
@@ -73,6 +73,9 @@ def _decode_document_block(block_dict: dict[str, Any]) -> str:
     media_type = source.get("media_type", "")
     data = source.get("data", "")
     title = block_dict.get("title", "")
+
+    if media_type == "text/plain" and data == "":
+        return f"[Document: {title or 'untitled'} (empty)]"
 
     if media_type == "text/plain" and data:
         try:
@@ -357,6 +360,11 @@ def convert_anthropic_to_internal(
                             image_parts = []
                             audio_parts = []
                             saw_tool_result = True
+                            tool_images: list[dict] = []
+                            if preserve_images:
+                                _extract_images_from_tool_result_content(
+                                    block_dict.get("content", ""), tool_images
+                                )
                             processed_messages.append(
                                 {
                                     "role": "tool",
@@ -366,12 +374,9 @@ def convert_anthropic_to_internal(
                                         max_tokens=max_tool_result_tokens,
                                         tokenizer=tokenizer,
                                     ),
+                                    _TOOL_IMAGES_KEY: tool_images,
                                 }
                             )
-                            if preserve_images:
-                                _extract_images_from_tool_result_content(
-                                    block_dict.get("content", ""), image_parts
-                                )
                         elif block_type == "thinking":
                             # User messages don't carry reasoning_content in the
                             # Qwen 3.6 template, so native mode simply drops these
@@ -851,10 +856,23 @@ def _extract_tool_result_content(
     Returns:
         Extracted text, potentially truncated if max_tokens is set.
     """
-    if isinstance(content, str):
+    if content is None:
+        result_text = ""
+    elif isinstance(content, str):
         result_text = content
     elif isinstance(content, list):
-        result_text = "\n".join(_text_from_content_blocks(content))
+        text_parts = []
+        for item in content:
+            block = None if isinstance(item, str) else _content_block_to_dict(item)
+            if (
+                block is not None
+                and block.get("type") == "document"
+                and isinstance(block.get("source"), dict)
+            ):
+                text_parts.append(_decode_document_block(block))
+            else:
+                text_parts.extend(_text_from_content_blocks([item]))
+        result_text = "\n".join(text_parts)
     elif isinstance(content, dict):
         if content.get("type") == "text":
             result_text = _json_text(content.get("text", ""))

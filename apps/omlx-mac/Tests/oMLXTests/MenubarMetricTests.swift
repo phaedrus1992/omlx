@@ -3,6 +3,7 @@
 // signature logic that gates status-item re-rasters.
 
 import Foundation
+import SwiftUI
 import XCTest
 @testable import oMLX
 
@@ -96,7 +97,8 @@ final class MenubarMetricTests: XCTestCase {
             live: MetricRates(promptTps: 100, generationTps: 10),
             average: MetricRates(promptTps: 200, generationTps: 20),
             alltime: nil,
-            serverRunning: true
+            serverRunning: true,
+            modelsLoaded: nil
         )
 
         XCTAssertTrue(store.serverIsRunning)
@@ -115,7 +117,8 @@ final class MenubarMetricTests: XCTestCase {
             live: MetricRates(promptTps: 100, generationTps: 10),
             average: MetricRates(promptTps: 200, generationTps: 20),
             alltime: MetricRates(promptTps: 300, generationTps: 30),
-            serverRunning: true
+            serverRunning: true,
+            modelsLoaded: nil
         )
 
         store.markServerStopped()
@@ -126,6 +129,28 @@ final class MenubarMetricTests: XCTestCase {
         XCTAssertNil(store.rates[.alltime])
         XCTAssertEqual(store.history[.live]?.promptTps, [100])
         XCTAssertEqual(store.history[.alltime]?.generationTps, [30])
+    }
+
+    func testModelIsLoadedSurvivesAFailedTickUntilCleared() {
+        let store = MenubarMetricsStore()
+        func tick(_ modelsLoaded: Int?) {
+            store.applyTick(
+                live: nil, average: nil, alltime: nil,
+                serverRunning: modelsLoaded != nil, modelsLoaded: modelsLoaded
+            )
+        }
+        XCTAssertFalse(store.modelIsLoaded)
+
+        tick(1)
+        XCTAssertTrue(store.modelIsLoaded)
+        tick(nil)
+        XCTAssertTrue(store.modelIsLoaded)
+        tick(0)
+        XCTAssertFalse(store.modelIsLoaded)
+
+        tick(1)
+        store.clearModelIsLoaded()
+        XCTAssertFalse(store.modelIsLoaded)
     }
 
     // MARK: - Model library scope pref
@@ -145,6 +170,53 @@ final class MenubarMetricTests: XCTestCase {
 
         defaults.set("garbage", forKey: MenubarMetricPrefs.modelLibraryScopeKey)
         XCTAssertEqual(MenubarMetricPrefs.modelLibraryScope, .all, "unknown raw values fall back to all")
+    }
+
+    // MARK: - Item visibility
+
+    func testItemVisibilityRule() {
+        let states = [(false, false), (true, false), (true, true), (false, true)]
+        func shown(_ rule: MenuBarItemVisibility) -> [Bool] {
+            states.map { rule.isShown(serverRunning: $0.0, modelLoaded: $0.1) }
+        }
+
+        XCTAssertEqual(shown(.always), [true, true, true, true])
+        XCTAssertEqual(shown(.serverRunning), [false, true, true, false])
+        XCTAssertEqual(shown(.modelLoaded), [false, false, true, false])
+    }
+
+    func testItemVisibilityPreferenceFallsBackToAlways() {
+        let defaults = UserDefaults.standard
+        let key = "test.itemVisibility.\(UUID().uuidString)"
+        defer { defaults.removeObject(forKey: key) }
+
+        defaults.removeObject(forKey: key)
+        XCTAssertEqual(MenubarMetricPrefs.visibility(forKey: key), .always)
+
+        defaults.set("model", forKey: key)
+        XCTAssertEqual(MenubarMetricPrefs.visibility(forKey: key), .modelLoaded)
+
+        defaults.set("garbage", forKey: key)
+        XCTAssertEqual(MenubarMetricPrefs.visibility(forKey: key), .always)
+    }
+
+    func testItemMenuCombinesSwitchAndRule() {
+        var isOn = true
+        var rule = MenuBarItemVisibility.modelLoaded
+        let menu = Binding<MenuBarItemVisibility?>(
+            isOn: Binding(get: { isOn }, set: { isOn = $0 }),
+            visibility: Binding(get: { rule }, set: { rule = $0 })
+        )
+        XCTAssertEqual(menu.wrappedValue, .modelLoaded)
+
+        menu.wrappedValue = nil
+        XCTAssertFalse(isOn)
+        XCTAssertEqual(rule, .modelLoaded)
+        XCTAssertNil(menu.wrappedValue)
+
+        menu.wrappedValue = .serverRunning
+        XCTAssertTrue(isOn)
+        XCTAssertEqual(rule, .serverRunning)
     }
 
     // MARK: - Glyph formatting
@@ -268,6 +340,73 @@ final class MenubarLogTests: XCTestCase {
         MenubarLog.write("log opened before any probe ran")
         XCTAssertTrue(FileManager.default.fileExists(atPath: MenubarLog.url.path))
         XCTAssertTrue(try contents().hasSuffix("log opened before any probe ran\n"))
+    }
+}
+
+final class MenubarVisibilityWatcherTests: XCTestCase {
+    func testOcclusionWhileTheWholeMenuBarIsHidden() {
+        XCTAssertFalse(MenubarVisibilityWatcher.occlusionIndicatesHiddenItem(
+            menuBarVisible: false, onScreen: true, underNotch: false
+        ))
+        XCTAssertTrue(MenubarVisibilityWatcher.occlusionIndicatesHiddenItem(
+            menuBarVisible: true, onScreen: true, underNotch: false
+        ))
+        XCTAssertTrue(MenubarVisibilityWatcher.occlusionIndicatesHiddenItem(
+            menuBarVisible: false, onScreen: false, underNotch: false
+        ))
+        XCTAssertTrue(MenubarVisibilityWatcher.occlusionIndicatesHiddenItem(
+            menuBarVisible: false, onScreen: true, underNotch: true
+        ))
+    }
+
+    @MainActor
+    func testAlertStaysOpenWithoutAModalSessionUntilAButtonIsClicked() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        defer { NSStatusBar.system.removeStatusItem(item) }
+        let alert = NSAlert()
+        for title in ["First", "Second", "Third", "Fourth"] {
+            alert.addButton(withTitle: title)
+        }
+
+        var responses: [Int] = []
+        for button in alert.buttons {
+            MenubarVisibilityWatcher(initial: item) { item }
+                .present(alert) { responses.append($0.rawValue) }
+            XCTAssertTrue(alert.window.isVisible)
+            XCTAssertNil(NSApp.modalWindow)
+            button.performClick(nil)
+            XCTAssertFalse(alert.window.isVisible)
+        }
+        XCTAssertEqual(responses, [1000, 1001, 1002, 1003])
+    }
+}
+
+final class MenubarFullScreenTests: XCTestCase {
+    private let item = CGRect(x: 811, y: 816, width: 38, height: 30)
+
+    private func covers(_ bounds: CGRect, layer: Int = 0) -> Bool {
+        MenubarFullScreen.covers(
+            itemFrame: item,
+            primaryScreenHeight: 846,
+            windows: [[
+                kCGWindowLayer as String: layer,
+                kCGWindowBounds as String: bounds.dictionaryRepresentation
+            ]]
+        )
+    }
+
+    func testFullScreenWindowOnTheItemsDisplayCoversTheItem() {
+        XCTAssertTrue(covers(CGRect(x: 0, y: 0, width: 1504, height: 846)))
+        XCTAssertFalse(covers(CGRect(x: -1504, y: 0, width: 1504, height: 846)))
+    }
+
+    func testWindowBelowTheMenuBarDoesNotCoverTheItem() {
+        XCTAssertFalse(covers(CGRect(x: 0, y: 30, width: 1504, height: 816)))
+    }
+
+    func testDesktopAndMenuBarWindowsDoNotCoverTheItem() {
+        XCTAssertFalse(covers(CGRect(x: 0, y: 0, width: 1504, height: 846), layer: -2_147_483_622))
+        XCTAssertFalse(covers(CGRect(x: 0, y: 0, width: 1504, height: 30), layer: 24))
     }
 }
 

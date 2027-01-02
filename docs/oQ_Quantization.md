@@ -42,7 +42,7 @@ Size in GB is about parameters × bits per weight ÷ 8. A 9B model at oQ4 is abo
 ## How it works
 
 1. Reads the model one tensor at a time.
-2. Measures how much each layer suffers from quantization.
+2. Measures how much the bits it plans for each layer change the model's next-token predictions.
 3. Plans the bits. Sensitive tensors get extra bits.
 4. Rounds and writes each tensor.
 
@@ -88,12 +88,18 @@ oQh stores weights as trellis codes. oMLX's own engine, built for Apple GPUs, ha
 
 The code types follow the FITQ specification.
 
-- **Models:** Qwen3.5, Qwen3.6, Qwen3.8, Qwen4, Qwen3.8-Flash-Next, GLM-5.3, DeepSeek V4.1, Hy4, Hy4-flash and ERNIE 5.5 Flash.
+- **Models:** Qwen3.5, Qwen3.6, Qwen3.8, Qwen4, Qwen3.8-Flash-Next, GLM-5.3, Ling 3.2 and 3.3 Flash, DeepSeek V4.1, Hy4, Hy4-flash, ERNIE 5.5 Flash, Inkling 2 Mini, LFM3 (text only), Muse Glimmer 1.5 and RecursiveSI Flint.
+- **Flint:** oQh encodes the routed experts. The dense layers, router and shared experts use the ordinary oQ plan. MoE expert offload supports Flint oQ, oQe and oQh v2 builds.
 - **Other models:** oQh stops with an error that names the model type.
 - **What changes:** every decoder linear the kernels can take, attention and experts alike.
 - **What stays:** embeddings, the output head, routers, norms, MTP heads and a few odd-shaped tensors.
+- **Levels:** oQh goes up to oQ6h. At oQ8 every target would take affine 8-bit anyway, so oQ8 builds use oQe.
+- **Spare bytes:** when targets reach the top trellis code with bytes to spare, as at oQ6h, those bytes turn whole blocks into 8-bit, affine or the source's own 8-bit format. Attention blocks go first, then the MoE blocks of the most sensitive layers.
 - **FP4 sources:** DeepSeek V4.1 and ERNIE 5.5 Flash take oQh below oQ4 only.
-- **Not supported:** mlx-lm, mlx-vlm, Splash, A8 prefill, ANE prefill, cluster tensor parallel and MoE expert offload.
+- **Inkling 2 Mini:** only the routed experts change. From oQ4 up, the experts the release ships in NVFP4 stay as they are.
+- [MoE expert offload](experimental/MoE_Expert_Offload.md#supported-models) supports oQh v2 builds with trellis experts, including Qwen4 builds with affine expert layers and Inkling 2 builds with NVFP4 expert layers.
+- **A8 prefill:** dense Qwen3.5-type builds and the experts of DeepSeek V4.1 builds support it on M5 and newer. The activations are quantized after the input rotation. Other MoE builds do not support it.
+- **Not supported:** mlx-lm, mlx-vlm, Splash, ANE prefill and cluster tensor parallel.
 - **Older builds:** oQh version 1 models still load.
 
 | Model | Level | Size | oQh v1 KL | oQh KL |
@@ -136,6 +142,7 @@ oQ works with models that mlx-lm or mlx-vlm can load. The source must be the ori
 - **DeepSeek V4:** no float16 output.
 - **Muse Spark Open:** uses mlx-lm's layout and keeps the LM head in BF16. NVFP4 experts stay as they are at oQ4 and above.
 - **Inkling 2 with a DSpark drafter:** the drafter is always kept.
+- **MiniMax M3.1 and Ling 3.3 Flash:** a DSpark drafter in `dspark/` is copied to the output.
 
 ## Benchmarks
 

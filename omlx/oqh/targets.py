@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import heapq
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from . import format as fmt
 
@@ -82,6 +82,7 @@ _V41_ROLES = {
     "ffn.experts.w3": "post",
     "ffn.experts.w2": "own",
 }
+_INKLING2_ROLES = {"mlp.experts.w13": "post", "mlp.experts.w2": "own"}
 _HY_V4_ROLES = {
     "self_attn.q_a_proj": "in",
     "self_attn.linear_gate": "in",
@@ -123,6 +124,56 @@ _ERNIE5_5_ROLES = {
     "ffn.switch_mlp.up_proj": "post",
     "ffn.switch_mlp.down_proj": "own",
 }
+_BAILING_ROLES = {
+    "attention.q_proj": "in",
+    "attention.k_proj": "in",
+    "attention.v_proj": "in",
+    "attention.f_proj": "in",
+    "attention.g_proj": "in",
+    "attention.o_proj": "own",
+    "attention.q_a_proj": "in",
+    "attention.q_b_proj": "q",
+    "attention.dense": "own",
+    "attention.indexer.wq_b": "q",
+    "attention.indexer.wk": "in",
+    "attention.indexer.wk_gate": "in",
+    **{k: v for k, v in _GLM5_NEXT_ROLES.items() if k.startswith("mlp.")},
+}
+_LFM3_ROLES = {
+    "self_attn.q_proj": "in",
+    "self_attn.k_proj": "in",
+    "self_attn.v_proj": "in",
+    "self_attn.o_proj": "own",
+    "conv.in_proj": "in",
+    "conv.out_proj": "own",
+    "feed_forward.w1": "post",
+    "feed_forward.w3": "post",
+    "feed_forward.w2": "own",
+}
+_MISTRAL_LARGE5_ROLES = {
+    "self_attn.wqkv_gate": "in",
+    "self_attn.qkv_proj": "in",
+    "self_attn.o_proj": "own",
+    "self_attn.indexer.wq_b": "own",
+    "mlp.w1": "post",
+    "mlp.w2": "own",
+    "mlp.shared_experts.w1": "post",
+    "mlp.shared_experts.w2": "own",
+    "mlp.routed_expert_down_proj": "shortcut",
+    "mlp.routed_expert_up_proj": "own",
+    "mlp.switch_mlp.w1": "own",
+    "mlp.switch_mlp.w2": "own",
+}
+_MUSE_GLIMMER_ROLES = {
+    "self_attn.q_proj": "in",
+    "self_attn.k_proj": "in",
+    "self_attn.v_proj": "in",
+    "self_attn.gate_proj": "in",
+    "self_attn.o_proj": "own",
+    "mlp.gate_proj": "post",
+    "mlp.up_proj": "post",
+    "mlp.down_proj": "own",
+}
 
 
 def _split(path: str):
@@ -139,11 +190,13 @@ class Scheme:
 
     roles: dict
     tensor_parallel: bool
-    # oQh levels must stay below this one, if set.
-    max_level: float | None = None
+    max_level: float = 8
     # Whether levels from fmt.AFFINE_LEVEL keep group scales; the fused MoE
     # kernels of the other families read row scales only.
     group_scales: bool = False
+    interleaved_gate_up: bool = False
+    gated_experts: bool = True
+    source_precision: dict = field(default_factory=dict)
 
     def group_size(self, oq_level) -> int | None:
         """Group size of the rotated weights at this level, None for row scales."""
@@ -171,6 +224,12 @@ class Scheme:
             return False
         return shape is None or trellis_fits(shape)
 
+    def keeps_source(self, path: str, planned) -> bool:
+        """A small projection left unquantized beside its planned target."""
+        m = _split(path)
+        target = m and self.source_precision.get(m.group("rest"))
+        return bool(target) and path.removesuffix(m.group("rest")) + target in planned
+
 
 # Qwen3.5, Qwen3.6 and Qwen3.8 checkpoints all use qwen3_5 / qwen3_5_moe. Their
 # blocks also fit two ranks; at the 256 cap that costs nothing, although the
@@ -181,11 +240,30 @@ GLM5_NEXT = Scheme(_GLM5_NEXT_ROLES, tensor_parallel=True, group_scales=True)
 DEEPSEEK_V41 = Scheme(_V41_ROLES, tensor_parallel=True, max_level=4)
 HY_V4 = Scheme(_HY_V4_ROLES, tensor_parallel=False, group_scales=True)
 ERNIE5_5 = Scheme(_ERNIE5_5_ROLES, tensor_parallel=False, max_level=4)
+INKLING2 = Scheme(_INKLING2_ROLES, tensor_parallel=False, interleaved_gate_up=True)
 _SCHEMES = {
+    "bailing_moe_v3_vl": Scheme(
+        _BAILING_ROLES,
+        tensor_parallel=False,
+        group_scales=True,
+        source_precision={
+            "attention.b_proj": "attention.q_proj",
+            "attention.g_proj": "attention.dense",
+        },
+    ),
     "deepseek_v41": DEEPSEEK_V41,
     "ernie5_5_moe": ERNIE5_5,
+    "flint": Scheme(_ROUTED_ROLES, tensor_parallel=False, group_scales=True),
     "hy_v4_vl": HY_V4,
     "hy_v4_flash": HY_V4,
+    "inkling2_loop": INKLING2,
+    "lfm3": Scheme(_LFM3_ROLES, tensor_parallel=False, group_scales=True),
+    "mistral_large5": Scheme(
+        _MISTRAL_LARGE5_ROLES, tensor_parallel=False, max_level=3.5, gated_experts=False
+    ),
+    "muse_glimmer": Scheme(
+        _MUSE_GLIMMER_ROLES, tensor_parallel=False, group_scales=True
+    ),
     "qwen3_5": QWEN,
     "qwen3_5_moe": QWEN,
     "qwen4_exp": QWEN4_EXP,
@@ -255,6 +333,7 @@ def reinvest(
     planned: dict,
     layer_scores: dict,
     group_size: int | None = None,
+    routed_scores: dict | None = None,
 ) -> dict[str, int]:
     """{path: bits} of the oQh targets within the bytes of their affine plan.
 
@@ -277,7 +356,7 @@ def reinvest(
 
     def key(path: str) -> tuple:
         layer = int(_split(path).group("idx"))
-        score = float(layer_scores.get(str(layer), 0.0))
+        score = _layer_score(path, layer, layer_scores, routed_scores)
         return (bits[path], _reinvest_rank(path), -score, layer, path)
 
     heap = [key(p) for p in bits]
@@ -318,15 +397,17 @@ def price(shape: tuple, bits: int, group_size: int | None = None) -> int:
 TRELLIS_LADDER = ("t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6")
 _TRELLIS_RATE = {"t2": 2, "t2p5": 2.5, "t3": 3, "t3p5": 3.5, "t4": 4, "t5": 5, "t6": 6}
 _ROUTED_UNIT = re.compile(
-    r"^(?P<pre>.+\.(?:switch_mlp|experts))\.(?P<proj>(?:gate|up|down)_proj|w[123])$"
+    r"^(?P<pre>.+\.(?:switch_mlp|experts))\.(?P<proj>(?:gate|up|down)_proj|w13|w[123])$"
 )
 _PROJ = {"gate_proj": "gate", "up_proj": "up", "down_proj": "down", "w1": "gate"}
 _PROJ.update({"w3": "up", "w2": "down", "gate": "gate", "up": "up", "down": "down"})
+_PROJ.update({"w13": "gate_up"})
 _SHARED_UNIT = re.compile(r"^(?P<pre>.+\.shared_expert)\.(?P<proj>gate|up|down)_proj$")
 _SHARED_EXPERTS = re.compile(
     r"^(?P<pre>.+\.shared_experts)\.(?:(?:gate|up|down)_proj|w[123])$"
 )
 _DENSE_PAIR = re.compile(r"^(?P<pre>.+\.(?:mlp|ffn))\.(?P<proj>gate|up)_proj$")
+_FEED_FORWARD_PAIR = re.compile(r"^(?P<pre>.+\.feed_forward)\.w[13]$")
 
 
 def _numel(shape) -> int:
@@ -342,26 +423,33 @@ def trellis_fits(shape) -> bool:
     return shape[-2] % 128 == 0 and k % 128 == 0 and (k % 512 == 0 or k < 2560)
 
 
+def _layer_score(path: str, layer: int, scores: dict, routed_scores) -> float:
+    if routed_scores and expert_projection(path) is not None:
+        scores = routed_scores
+    return float(scores.get(str(layer), 0.0))
+
+
 def expert_projection(path: str) -> tuple[str, str] | None:
     """(experts module path, gate | up | down) of a routed expert target, else None."""
     m = _ROUTED_UNIT.match(path)
     return None if m is None else (m["pre"], _PROJ[m["proj"]])
 
 
-def whole_units(paths) -> set[str]:
+def whole_units(paths, gated: bool = True) -> set[str]:
     """The paths left once expert units with a projection missing are dropped.
 
-    Format version 2 stores an expert stack's gate and up as one tensor next to
-    its down projection, so a routed or shared expert is a target whole or not
-    at all. A ``shared_expert`` runs in one launch with its block's routed
-    experts, so it is a target only with them.
+    Format version 2 stores an expert stack's gate and up (a non-gated expert's
+    ``w1``) as one tensor next to its down projection, so a routed or shared
+    expert is a target whole or not at all. A ``shared_expert`` runs in one
+    launch with its block's routed experts, so it is a target only with them.
     """
     found: dict[str, set] = {}
     for path in paths:
         m = _ROUTED_UNIT.match(path) or _SHARED_UNIT.match(path)
         if m:
             found.setdefault(m["pre"], set()).add(_PROJ[m["proj"]])
-    whole = {pre for pre, kinds in found.items() if kinds == {"gate", "up", "down"}}
+    units = ({"gate", "up", "down"}, {"gate_up", "down"}) if gated else ({"gate", "down"},)
+    whole = {pre for pre, kinds in found.items() if kinds in units}
     whole -= {
         pre
         for pre in whole
@@ -397,11 +485,15 @@ def trellis_outputs(members: dict) -> list[tuple[str, tuple, bool]]:
         _PROJ[(_ROUTED_UNIT.match(p) or _SHARED_UNIT.match(p))["proj"]]: p
         for p in paths
     }
-    gate = tuple(members[by["gate"]])
+    if "gate_up" in by:
+        gate_up = tuple(members[by["gate_up"]])
+    else:
+        gate = tuple(members[by["gate"]])
+        gate_up = (*gate[:-2], (2 if "up" in by else 1) * gate[-2], gate[-1])
     base = m["pre"]
     routed = _ROUTED_UNIT.match(paths[0]) is not None
     return [
-        (f"{base}.gate_up_proj", (*gate[:-2], 2 * gate[-2], gate[-1]), True),
+        (f"{base}.gate_up_proj", gate_up, True),
         (f"{base}.down_proj", tuple(members[by["down"]]), not routed),
     ]
 
@@ -412,6 +504,7 @@ def _unit_of(path: str) -> str:
         (_SHARED_UNIT, ""),
         (_SHARED_EXPERTS, ""),
         (_DENSE_PAIR, ".gate_up"),
+        (_FEED_FORWARD_PAIR, ".gate_up"),
     ):
         m = rx.match(path)
         if m:
@@ -424,7 +517,7 @@ def _trellis_group(path: str) -> str:
         return "routed"
     if ".shared_expert" in path:
         return "shared"
-    if re.search(r"\.(?:mlp|ffn)\.", path):
+    if re.search(r"\.(?:mlp|ffn|feed_forward)\.", path):
         return "mlp"
     return "attn"
 
@@ -434,6 +527,7 @@ def trellis_plan(
     shapes: dict,
     sensitivity: dict,
     group_size: int | None = None,
+    routed_scores: dict | None = None,
 ) -> dict:
     """oQh trellis codes for the planned widths, at the bytes those widths price to.
 
@@ -469,7 +563,7 @@ def trellis_plan(
         m = _LAYER.search(key)
         layer = int(m.group("idx")) if m else -1
         rank = min(_reinvest_rank(p) for p in units[key])
-        score = float(sensitivity.get(str(layer), 0.0))
+        score = _layer_score(next(iter(units[key])), layer, sensitivity, routed_scores)
         return (_TRELLIS_RATE[code], rank, -score, layer, key)
 
     code_of = {}
@@ -535,3 +629,53 @@ def trellis_plan(
         spent = sum(cost(k, code_of[k]) for k in g["units"])
         report[name] = {"budget": g["budget"], "bytes": spent, "units": len(g["units"])}
     return {"tensors": tensors, "groups": report}
+
+
+def affine_blocks(
+    plan: dict,
+    shapes: dict,
+    sensitivity: dict,
+    affine: dict,
+    routed_scores: dict | None = None,
+) -> list[str]:
+    """Targets that leave a trellis plan for their ``affine`` spec, a block at a time.
+
+    The bytes the plan's groups leave unspent buy blocks (one layer's attention,
+    deltanet or MLP targets): the mixers first, then the MLP blocks of the most
+    sensitive layers. Only blocks whose targets all sit at the top code qualify,
+    and a block moves whole, so every fused launch keeps one format.
+    """
+    tensors = plan["tensors"]
+    left = sum(g["budget"] - g["bytes"] for g in plan["groups"].values())
+    top = TRELLIS_LADDER[-1]
+    blocks: dict[tuple, list[str]] = {}
+    for path in tensors:
+        m = _split(path)
+        mlp = _trellis_group(path) != "attn"
+        kind = m.group("rest").split(".")[0]
+        blocks.setdefault((mlp, int(m.group("idx")), kind), []).append(path)
+
+    def order(key: tuple) -> tuple:
+        mlp, layer, kind = key
+        score = _layer_score(blocks[key][0], layer, sensitivity, routed_scores)
+        return (mlp, -score, layer, kind)
+
+    moved = []
+    for key in sorted(blocks, key=order):
+        members = blocks[key]
+        if any(tensors[p]["code"] != top for p in members):
+            continue
+        units: dict[str, dict] = {}
+        for p in members:
+            units.setdefault(_unit_of(p), {})[p] = shapes[p]
+        trellis = sum(
+            trellis_bytes(s, top, sh)
+            for u in units.values()
+            for _, s, sh in trellis_outputs(u)
+        )
+        cost = sum(_affine_bytes(shapes[p], affine[p]) for p in members) - trellis
+        if cost > left:
+            continue
+        left -= cost
+        moved += members
+    return moved

@@ -14,6 +14,7 @@ import mlx.core as mx
 
 from ... import checkpoint, oqh, trellis
 from ...tensors import unpack
+from ..qwen4_exp.kernels import gather_experts
 from . import kernels
 
 _L2_EPS = 1e-6
@@ -225,13 +226,13 @@ class RMSNorm:
         return mx.fast.rms_norm(x, self.weight, self.eps)
 
 
-def _layer_norm(x: mx.array, weight: mx.array, bias: mx.array, eps: float):
+def layer_norm(x: mx.array, weight: mx.array, bias: mx.array):
     """LayerNorm whose scale and shift round once, as on Metal; MLX CUDA rounds
     the product and the sum separately."""
     dtype = mx.result_type(x, weight, bias)
     y = x.astype(mx.float32)
     y = y - y.mean(axis=-1, keepdims=True)
-    y = y * mx.rsqrt((y * y).mean(axis=-1, keepdims=True) + eps)
+    y = y * mx.rsqrt((y * y).mean(axis=-1, keepdims=True) + _K_NORM_EPS)
     y = y.astype(dtype).astype(mx.float32)
     y = weight.astype(mx.float32) * y + bias.astype(mx.float32)
     return y.astype(dtype)
@@ -315,18 +316,7 @@ class ExpertBank:
             return mx.gather_mm(
                 x, self.weight, rhs_indices=experts, sorted_indices=True
             )
-        return mx.gather_qmm(
-            x,
-            self.weight,
-            self.scales,
-            self.biases,
-            rhs_indices=experts,
-            transpose=True,
-            group_size=self.quant["group_size"],
-            bits=self.quant["bits"],
-            mode=self.quant.get("mode", "affine"),
-            sorted_indices=True,
-        )
+        return gather_experts(x, self.bank(), experts)
 
 
 def routed(banks, x, experts, weights, limit) -> mx.array:
@@ -351,6 +341,8 @@ def routed(banks, x, experts, weights, limit) -> mx.array:
 
 
 class Moe:
+    joins_affine_banks = False
+
     def __init__(
         self, weights: dict[str, mx.array], prefix: str, quant, config: Config
     ):
@@ -382,15 +374,15 @@ class Moe:
             ExpertBank.load(weights, f"{prefix}.switch_mlp.{name}", quant)
             for name in ("gate_proj", "up_proj", "down_proj")
         )
-        # oQh: gate | up as one bank for the expert kernel; gate and up view it.
-        self.oqh_pair = None
-        if self.gate.rotation is not None:
+        self.pair = None
+        affine = self.gate.scales is not None and self.joins_affine_banks
+        if self.gate.rotation is not None or affine:
             oqh.check_shared(self.gate, self.up)
             pair = [
                 mx.concatenate([a, b], axis=1) if a is not None else None
                 for a, b in zip(self.gate.bank()[:3], self.up.bank()[:3])
             ]
-            self.oqh_pair = (*pair, self.gate.quant)
+            self.pair = (*pair, self.gate.quant)
             inner = self.gate.weight.shape[1]
             for bank, part in (
                 (self.gate, slice(0, inner)),
@@ -405,9 +397,8 @@ class Moe:
         if self.trellis is not None:
             return out + self.trellis.parameters() + shared
         banks = (self.gate, self.up, self.down)
-        if self.oqh_pair is not None:
-            out += [a for a in self.oqh_pair[:3] if a is not None]
-            banks = (self.down,)
+        if self.pair is not None:
+            out += [a for a in self.pair[:3] if a is not None]
         for bank in banks:
             out += bank.parameters()
         return out + shared
@@ -417,11 +408,16 @@ class Moe:
         logits = x.astype(mx.float32) @ self.router_t
         scores = mx.sigmoid(logits)
         k = self.top_k
-        experts = mx.argpartition(-(scores + self.bias), kth=k - 1, axis=-1)[..., :k]
+        ranks = self.eligible(scores + self.bias)
+        experts = mx.argpartition(-ranks, kth=k - 1, axis=-1)[..., :k]
         weights = mx.take_along_axis(scores, experts, axis=-1)
         if k > 1 and self.norm:
             weights = weights / weights.sum(axis=-1, keepdims=True)
         return experts, weights * self.scale
+
+    def eligible(self, ranks: mx.array) -> mx.array:
+        """``ranks`` [B, L, experts] with -inf where a token may not go."""
+        return ranks
 
     def _trellis_routed(self, x: mx.array, experts: mx.array, weights: mx.array):
         k = experts.shape[-1]
@@ -586,6 +582,9 @@ class SparseState:
 class SparseAttention:
     """Latent attention over the keys an indexer selects for each query."""
 
+    score_dtype = mx.bfloat16
+    rotary_dim = 0
+
     def __init__(
         self, weights: dict[str, mx.array], prefix: str, quant, config: Config
     ):
@@ -638,7 +637,7 @@ class SparseAttention:
         return mx.sum(mx.softmax(logits, axis=2) * keys, axis=2)
 
     def _advance_pool(self, state: SparseState, x: mx.array) -> None:
-        keys = _layer_norm(self.wk(x), *self.k_norm, _K_NORM_EPS)
+        keys = layer_norm(self.wk(x), *self.k_norm)
         gate = x @ self.pool_gate
         if state.tail_kv is not None:
             keys = mx.concatenate([state.tail_kv, keys], axis=1)
@@ -682,6 +681,7 @@ class SparseAttention:
                     weights[a : a + _SCORE_ROWS],
                     position[a : a + _SCORE_ROWS],
                     kp,
+                    self.score_dtype,
                 )
                 for a in range(0, q.shape[0], _SCORE_ROWS)
             ],
@@ -699,19 +699,24 @@ class SparseAttention:
             axis=0,
         )
 
+    def index_queries(self, qr: mx.array, position: int) -> mx.array:
+        config = self.config
+        return self.wq_b(qr).reshape(-1, config.index_heads, config.index_dim)
+
     def _select(
         self, x: mx.array, qr: mx.array, state: SparseState, start: int, past: int
     ) -> mx.array:
         """Key positions [rows, width] of chunk rows from ``start``; -1 pads."""
         config = self.config
-        kp, heads, dim = config.index_kpool, config.index_heads, config.index_dim
-        rows = x.shape[1] - start
+        kp, rows = config.index_kpool, x.shape[1] - start
         pool = state.pool[0]
         count = min(config.index_topk // kp, pool.shape[0])
-        q = self.wq_b(qr[0, start:]).reshape(rows, heads, dim)
+        q = self.index_queries(qr[0, start:], past + start)
         weights = (self.weights_proj(x[0, start:]) * self.weight_scale).astype(q.dtype)
         position = past + start + mx.arange(rows)
-        picked = kernels.select_windows(q, pool, weights, past + start, kp, count)
+        picked = kernels.select_windows(
+            q, pool, weights, past + start, kp, count, self.score_dtype
+        )
         if picked is None:
             scores = self.window_scores(q, pool, weights, past + start)
             picked = self.top(scores, count)
@@ -765,7 +770,7 @@ class SparseAttention:
                     kv[0, 0],
                     tokens[a : a + _ATTEND_ROWS],
                     self.scale,
-                )
+                )[..., : self.config.kv_rank]
                 for a in range(0, tokens.shape[0], _ATTEND_ROWS)
             ],
             axis=1,
@@ -805,9 +810,10 @@ class SparseAttention:
     def state_arrays(self, layer: int, state: SparseState) -> dict[str, mx.array]:
         """Latent and pooled rows added since the last call, and the tail."""
         kv_from, pool_from = state.sent
-        out = {f"{layer}.kv": state.kv[:, :, kv_from:]}
+        # mlx: a slice keeps the whole cache buffer.
+        out = {f"{layer}.kv": mx.contiguous(state.kv[:, :, kv_from:])}
         if state.pool is not None:
-            out[f"{layer}.pool"] = state.pool[:, pool_from:]
+            out[f"{layer}.pool"] = mx.contiguous(state.pool[:, pool_from:])
         if state.tail_kv is not None:
             out[f"{layer}.tail_kv"] = state.tail_kv
             out[f"{layer}.tail_gate"] = state.tail_gate
@@ -823,16 +829,16 @@ class SparseAttention:
 
 
 def _index_scores(
-    q: mx.array, pool: mx.array, weights: mx.array, position: mx.array, kpool: int
+    q: mx.array,
+    pool: mx.array,
+    weights: mx.array,
+    position: mx.array,
+    kpool: int,
+    dtype: mx.Dtype,
 ) -> mx.array:
-    """Scores [rows, windows] of pooled keys for queries ``q`` [rows, heads, dim].
-
-    The head sum runs in float32 and rounds once to the query dtype. A window
-    that is not complete at the query position scores lowest.
-    """
     head = q.astype(mx.float32) @ pool.astype(mx.float32).T
     scores = (mx.maximum(head, 0) * weights.astype(mx.float32)[..., None]).sum(axis=1)
-    scores = scores.astype(q.dtype)
+    scores = scores.astype(dtype)
     end = (mx.arange(pool.shape[0]) + 1) * kpool - 1
     return mx.where(end[None] <= position[:, None], scores, -1e30)
 

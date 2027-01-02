@@ -333,41 +333,6 @@ def _thinking_close_pattern(
     )
 
 
-def _thinking_budget_token_to_piece(
-    tokenizer: Any, token_id: int
-) -> str | bytes | None:
-    """Best-effort token piece lookup for UTF-8-safe budget forcing."""
-    try:
-        token = tokenizer.convert_ids_to_tokens(token_id)
-        if isinstance(token, bytes):
-            return token
-        if isinstance(token, str):
-            byte_fallback = re.fullmatch(r"(?:<0x[0-9A-Fa-f]{2}>)+", token)
-            if byte_fallback is not None:
-                return bytes(
-                    int(match.group(1), 16)
-                    for match in re.finditer(r"<0x([0-9A-Fa-f]{2})>", token)
-                )
-            byte_decoder = getattr(tokenizer, "byte_decoder", None)
-            if isinstance(byte_decoder, dict) and token:
-                try:
-                    return bytes(byte_decoder[character] for character in token)
-                except (KeyError, TypeError, ValueError):
-                    pass
-            return token
-    except (AttributeError, KeyError, TypeError, ValueError):
-        pass
-    try:
-        return tokenizer.decode([token_id], skip_special_tokens=False)
-    except TypeError:
-        try:
-            return tokenizer.decode([token_id])
-        except Exception:
-            return None
-    except Exception:
-        return None
-
-
 @contextmanager
 def _cache_only_prompt_prefill(mlx_generate: Any):
     """Mark MLX-LM's prompt loops as cache-only prefill for models that ask.
@@ -438,6 +403,27 @@ def _sample_with_stated_parameters(mlx_server: Any):
 
 
 @contextmanager
+def _accept_token_id_prompts(mlx_server: Any):
+    response_generator_type = mlx_server.ResponseGenerator
+    original_tokenize = response_generator_type._tokenize
+
+    @wraps(original_tokenize)
+    def tokenize_or_passthrough(
+        instance: Any, request_tokenizer: Any, request: Any, args: Any
+    ) -> Any:
+        prompt = getattr(request, "prompt", None)
+        if isinstance(prompt, list) and all(isinstance(t, int) for t in prompt):
+            return prompt, [prompt], ["assistant"], "normal", None
+        return original_tokenize(instance, request_tokenizer, request, args)
+
+    response_generator_type._tokenize = tokenize_or_passthrough
+    try:
+        yield
+    finally:
+        response_generator_type._tokenize = original_tokenize
+
+
+@contextmanager
 def _install_thinking_budget_support(mlx_server: Any, tokenizer: Any):
     """Make the rank honor a per-request ``thinking_budget``.
 
@@ -448,7 +434,11 @@ def _install_thinking_budget_support(mlx_server: Any, tokenizer: Any):
     an ``omlx`` ``ThinkingBudgetProcessor`` appended, enforcing the budget in
     the rank's decode loop exactly like single-machine inference does.
     """
-    from omlx.api.thinking import ThinkingBudgetProcessor, prompt_opens_thinking
+    from omlx.api.thinking import (
+        BudgetTokenPieces,
+        ThinkingBudgetProcessor,
+        prompt_opens_thinking,
+    )
 
     think_end_ids, think_start_id = _think_token_ids(tokenizer)
     if not think_end_ids:
@@ -461,8 +451,7 @@ def _install_thinking_budget_support(mlx_server: Any, tokenizer: Any):
     think_end_text = getattr(tokenizer, "think_end", None) or "</think>"
     leading_ids, trailing_ids = _thinking_close_pattern(tokenizer, think_end_text)
 
-    def token_to_piece(token_id: int) -> str | bytes | None:
-        return _thinking_budget_token_to_piece(tokenizer, token_id)
+    token_to_piece = BudgetTokenPieces(tokenizer)
 
     @wraps(original_tokenize)
     def tokenize_with_thinking_state(
@@ -495,7 +484,9 @@ def _install_thinking_budget_support(mlx_server: Any, tokenizer: Any):
                 ThinkingBudgetProcessor(
                     think_end_token_ids=think_end_ids,
                     budget=budget,
-                    think_start_token_id=think_start_id,
+                    think_start_token_ids=(
+                        [think_start_id] if think_start_id is not None else None
+                    ),
                     leading_token_ids=leading_ids,
                     trailing_token_ids=trailing_ids,
                     token_to_piece=token_to_piece,
@@ -1789,6 +1780,7 @@ def run_worker(args: argparse.Namespace) -> int:
                         mx,
                         generation_stream,
                     ),
+                    _accept_token_id_prompts(mlx_server),
                     _install_thinking_budget_support(
                         mlx_server,
                         provider.tokenizer,

@@ -15,6 +15,17 @@ import mlx.core as mx
 # softmax rows (heads x tokens) far below the Metal 2^32-thread grid limit.
 ENCODER_BATCH_TOKEN_BUDGET = 32768
 
+ENCODER_BATCH_LAUNCH_OVERHEAD_TOKENS = 1536
+
+# mlx: mx.compile keeps one traced graph per input shape and never evicts it.
+MAX_COMPILED_TOKENS = 64
+
+
+def uses_compiled_forward(input_ids: mx.array) -> bool:
+    """Return whether a batch is one short row, which bounds the compiled shapes."""
+    rows, tokens = input_ids.shape
+    return rows == 1 and tokens <= MAX_COMPILED_TOKENS
+
 
 @dataclass
 class BaseModelArgs:
@@ -41,20 +52,43 @@ class BaseModelOutput:
 
 
 def token_budget_batches(lengths: list[int], budget: int) -> list[list[int]]:
-    """Group indices by ascending length so each padded batch fits ``budget``.
+    """Group indices by ascending length within ``budget``, minimizing padding.
 
-    An item longer than ``budget`` gets a batch of its own.
+    An item longer than ``budget`` gets a batch of its own. Zero-length items
+    join a non-empty batch when they fit.
     """
-    batches: list[list[int]] = []
-    batch: list[int] = []
-    for index in sorted(range(len(lengths)), key=lengths.__getitem__):
-        # Ascending order makes this item's length the batch's padded length.
-        if batch and (len(batch) + 1) * lengths[index] > budget:
-            batches.append(batch)
-            batch = []
-        batch.append(index)
-    if batch:
-        batches.append(batch)
+    order = sorted(range(len(lengths)), key=lengths.__getitem__)
+    n = len(order)
+    cost = [0] * (n + 1)
+    stop = [n] * (n + 1)
+    run_end = [n] * (n + 1)
+    # Invariant: an optimal batch ends where the length changes or where it is full.
+    for start in reversed(range(n)):
+        if start + 1 < n and lengths[order[start]] != lengths[order[start + 1]]:
+            run_end[start] = start + 1
+        else:
+            run_end[start] = run_end[start + 1]
+        end = start
+        while end < n:
+            width = max(lengths[order[end]], 1)
+            last = run_end[end]
+            if (last - start) * width > budget:
+                last = max(start + budget // width, end, start + 1)
+            if last == end:
+                break
+            total = (last - start) * width + cost[last]
+            total += ENCODER_BATCH_LAUNCH_OVERHEAD_TOKENS
+            if end == start or total <= cost[start] or lengths[order[end - 1]] == 0:
+                cost[start] = total
+                stop[start] = last
+            if last < run_end[end]:
+                break
+            end = last
+    batches = []
+    start = 0
+    while start < n:
+        batches.append(order[start : stop[start]])
+        start = stop[start]
     return batches
 
 
@@ -109,6 +143,16 @@ def last_token_pool(
     reverse_indices = mx.argmax(attention_mask[:, ::-1], axis=1)
     sequence_lengths = attention_mask.shape[1] - reverse_indices - 1
     return hidden_states[mx.arange(hidden_states.shape[0]), sequence_lengths]
+
+
+def check_media_input_length(input_ids: mx.array, max_length: int) -> None:
+    """Reject a long media batch, since truncation can cut media placeholders."""
+    length = input_ids.shape[1]
+    if length > max_length:
+        raise ValueError(
+            f"Embedding input is {length} tokens, which exceeds the "
+            f"{max_length}-token limit for media inputs"
+        )
 
 
 def normalize_embeddings(embeddings: mx.array) -> mx.array:

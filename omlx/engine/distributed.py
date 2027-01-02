@@ -697,7 +697,10 @@ raise SystemExit(2)
                 "guided grammar is not yet supported by distributed inference"
             )
         if kwargs.get("logit_bias"):
-            raise ValueError("logit_bias is not yet supported by distributed inference")
+            raise InvalidRequestError(
+                "logit_bias is not supported by distributed inference",
+                field="logit_bias",
+            )
         if kwargs.get("specprefill") is True:
             raise ValueError("SpecPrefill is not supported by distributed inference")
         if kwargs.get("no_repeat_ngram_size"):
@@ -710,7 +713,7 @@ raise SystemExit(2)
     def _completion_payload(
         self,
         *,
-        prompt: str,
+        prompt: str | list[int],
         max_tokens: int,
         temperature: float,
         top_p: float,
@@ -1331,11 +1334,7 @@ raise SystemExit(2)
                 new_text=text,
                 prompt_tokens=int(usage["prompt_tokens"]),
                 completion_tokens=int(usage["completion_tokens"]),
-                finish_reason=(
-                    "tool_calls"
-                    if tool_calls
-                    else (choice.get("finish_reason") or "stop")
-                ),
+                finish_reason=choice.get("finish_reason") or "stop",
                 tool_calls=tool_calls,
                 cached_tokens=int(details.get("cached_tokens", 0)),
                 generated_at=started_at,
@@ -1597,7 +1596,7 @@ raise SystemExit(2)
             new_text="",
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
-            finish_reason=("tool_calls" if tool_calls else (finish_reason or "stop")),
+            finish_reason=finish_reason or "stop",
             finished=True,
             tool_calls=tool_calls,
             cached_tokens=cached_tokens,
@@ -1608,7 +1607,7 @@ raise SystemExit(2)
 
     async def generate(
         self,
-        prompt: str,
+        prompt: str | list[int],
         max_tokens: int = 256,
         temperature: float = 0.7,
         top_p: float = 0.9,
@@ -1695,7 +1694,7 @@ raise SystemExit(2)
 
     async def stream_generate(
         self,
-        prompt: str,
+        prompt: str | list[int],
         max_tokens: int = 256,
         temperature: float = 0.7,
         top_p: float = 0.9,
@@ -1723,7 +1722,11 @@ raise SystemExit(2)
             stream=True,
             kwargs=kwargs,
         )
-        prompt_tokens = len(self._tokenizer.encode(prompt))
+        prompt_tokens = (
+            len(prompt)
+            if isinstance(prompt, list)
+            else len(self._tokenizer.encode(prompt))
+        )
         completion_tokens = 0
         cached_tokens = 0
         finish_reason: str | None = None

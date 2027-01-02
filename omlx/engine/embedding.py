@@ -19,6 +19,7 @@ import mlx.core as mx
 
 from ..engine_core import get_mlx_executor, get_torch_executor
 from ..models.embedding import EmbeddingOutput, MLXEmbeddingModel
+from ..patches.trusted_remote_code import remote_code_trust
 from .base import BaseNonStreamingEngine
 from .forward_fairness import ForwardFairnessGate
 from .transformers_engine import TorchEmbeddingModel
@@ -107,6 +108,11 @@ class EmbeddingEngine(BaseNonStreamingEngine):
         """Get the processor/tokenizer."""
         return self._model.processor if self._model else None
 
+    @property
+    def prompts(self) -> dict[str, str]:
+        """Named prompts the loaded model ships, empty when not loaded."""
+        return self._model.prompts if self._model else {}
+
     def max_input_tokens(self, max_length: int | None = None) -> int | None:
         """Per-input token limit ``embed(max_length=...)`` applies, if loaded."""
         return self._model.effective_max_length(max_length) if self._model else None
@@ -143,7 +149,8 @@ class EmbeddingEngine(BaseNonStreamingEngine):
             audio_max_seconds=self._audio_max_seconds,
         )
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(self._executor(), self._model.load)
+        load = remote_code_trust(self._trust_remote_code)(self._model.load)
+        await loop.run_in_executor(self._executor(), load)
         logger.info(f"Embedding engine started: {self._model_name}")
 
     async def stop(self) -> None:
@@ -166,6 +173,7 @@ class EmbeddingEngine(BaseNonStreamingEngine):
         max_length: int | None = None,
         padding: bool = True,
         truncation: bool = True,
+        prompt: str | None = None,
     ) -> EmbeddingOutput:
         """
         Generate embeddings for input texts.
@@ -176,6 +184,7 @@ class EmbeddingEngine(BaseNonStreamingEngine):
                 model resolves its configured limit.
             padding: Whether to pad shorter sequences
             truncation: Whether to truncate longer sequences
+            prompt: Instruction for every input (see MLXEmbeddingModel.embed)
 
         Returns:
             EmbeddingOutput with embeddings and token count
@@ -226,6 +235,7 @@ class EmbeddingEngine(BaseNonStreamingEngine):
                             max_length=max_length,
                             padding=padding,
                             truncation=truncation,
+                            prompt=prompt,
                         )
                     finally:
                         if not self._transformers:

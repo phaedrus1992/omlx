@@ -26,6 +26,7 @@ import numpy as np
 
 from ..engine_core import get_mlx_executor
 from ..patches.mlx_audio_compat import ensure_qwen3_asr_audio_quantization
+from ..patches.trusted_remote_code import remote_code_trust
 from .base import BaseNonStreamingEngine
 
 logger = logging.getLogger(__name__)
@@ -70,11 +71,11 @@ def _normalize_stt_generate_language(
     language: str | None,
 ) -> str | None:
     """Normalize API language hints for the specific mlx-audio STT backend."""
-    if language is None:
-        return None
-
-    normalized = language.strip()
+    normalized = (language or "").strip()
     if not normalized:
+        # mlx-audio: Cohere ASR v2 generate() defaults to "en"; "auto" lets it detect.
+        if type(model).__module__.startswith(_COHERE_ASR_V2_MODULE):
+            return "auto"
         return None
 
     if _stt_model_expects_language_names(model):
@@ -117,7 +118,7 @@ def _normalize_result_language(raw_lang: Any) -> Any:
     """Normalize the language field returned by mlx-audio backends."""
     if isinstance(raw_lang, list):
         raw_lang = raw_lang[0] if raw_lang else None
-    if isinstance(raw_lang, str) and raw_lang.lower() == "none":
+    if isinstance(raw_lang, str) and raw_lang.lower() in ("none", "auto"):
         return None
     return raw_lang
 
@@ -177,6 +178,7 @@ def _map_stt_prompt_kwargs(model: Any, prompt: str | None) -> dict[str, str]:
     return {}
 
 
+_COHERE_ASR_V2_MODULE = "mlx_audio.stt.models.cohere_asr_v2."
 _NEMOTRON_TRANSCRIBE_MODULE = "mlx_audio.stt.models.nemotron_transcribe."
 _VIBEVOICE_ASR_MODULE = "mlx_audio.stt.models.vibevoice_asr."
 _SPEAKER_TAG = re.compile(r"<spk:(\d+)>\s*", re.IGNORECASE)
@@ -706,7 +708,7 @@ class STTEngine(BaseNonStreamingEngine):
     for mlx-audio backends that expose ``generate(..., stream=True)``.
     """
 
-    def __init__(self, model_name: str, **kwargs):
+    def __init__(self, model_name: str, trust_remote_code: bool = False, **kwargs):
         """
         Initialize the STT engine.
 
@@ -716,6 +718,7 @@ class STTEngine(BaseNonStreamingEngine):
         """
         super().__init__()
         self._model_name = model_name
+        self._trust_remote_code = trust_remote_code
         self._model = None
         self._kwargs = kwargs
         self._realtime_active = False
@@ -748,6 +751,7 @@ class STTEngine(BaseNonStreamingEngine):
 
         model_name = self._model_name
 
+        @remote_code_trust(self._trust_remote_code)
         def _load_sync():
             ensure_qwen3_asr_audio_quantization()
             # load_model returns a single nn.Module, not a tuple

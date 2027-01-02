@@ -21,6 +21,7 @@ Usage:
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import math
@@ -75,6 +76,33 @@ def resolve_default_base_path() -> Path:
         return Path(raw).expanduser().resolve()
 
     return DEFAULT_BASE_PATH
+
+
+def _broken_symlink(path: Path) -> Path | None:
+    return next(
+        (
+            p
+            for p in (path, *path.parents)
+            if os.path.islink(p) and not os.path.exists(p)
+        ),
+        None,
+    )
+
+
+def resolve_model_dir(path: str | Path) -> Path:
+    """Resolve a model directory, or keep its path if a symlink on it is broken."""
+    path = Path(path).expanduser().absolute()
+    return path if _broken_symlink(path) else path.resolve()
+
+
+def create_model_dir(path: Path) -> bool:
+    """Create a missing model directory and return whether it was created."""
+    if path.exists():
+        return False
+    if link := _broken_symlink(path):
+        raise FileNotFoundError(errno.ENOENT, "Broken symlink", str(link))
+    path.mkdir(parents=True, exist_ok=True)
+    return True
 
 
 def get_system_memory() -> int:
@@ -302,9 +330,9 @@ class ModelSettings:
             List of resolved model directory paths.
         """
         if self.model_dirs:
-            return [Path(d).expanduser().resolve() for d in self.model_dirs]
+            return [resolve_model_dir(d) for d in self.model_dirs]
         if self.model_dir:
-            return [Path(self.model_dir).expanduser().resolve()]
+            return [resolve_model_dir(self.model_dir)]
         return [base_path / "models"]
 
     def get_model_dir(self, base_path: Path) -> Path:
@@ -417,6 +445,7 @@ class CacheSettings:
 
     enabled: bool = True
     hot_cache_only: bool = False
+    cache_compression: bool = False
     ssd_cache_dir: str | None = None  # None means ~/.omlx/cache
     ssd_cache_max_size: str = "auto"  # "auto" reserves half of available cache space
     hot_cache_max_size: str = "0"  # "0" = disabled, e.g. "8GB"
@@ -521,6 +550,7 @@ class CacheSettings:
         return {
             "enabled": self.enabled,
             "hot_cache_only": self.hot_cache_only,
+            "cache_compression": self.cache_compression,
             # Keep the legacy effective bool for older readers while the mode
             # key lets current readers retain the auto policy across reloads.
             "gdn_ssd_split_enabled": self.get_gdn_ssd_split_enabled(),
@@ -573,6 +603,7 @@ class CacheSettings:
         return cls(
             enabled=data.get("enabled", True),
             hot_cache_only=data.get("hot_cache_only", False),
+            cache_compression=data.get("cache_compression", False),
             gdn_ssd_split_enabled=legacy_split,
             gdn_ssd_pending_max_size=data.get(
                 "gdn_ssd_pending_max_size", "512MB"
@@ -595,11 +626,10 @@ MemoryGuardTier = Literal["safe", "balanced", "aggressive", "custom"]
 VALID_MEMORY_GUARD_TIERS: set[str] = {"safe", "balanced", "aggressive", "custom"}
 
 # KV cache storage formats `splash serve --kv-format` accepts.
-SPLASH_KV_FORMATS = frozenset({"int8", "bf16"})
+SPLASH_KV_FORMATS = frozenset({"int8", "bf16", "nvfp4"})
 # Activation precisions `splash serve --activations` accepts (Splash 1.6.1+).
 SPLASH_ACTIVATIONS = frozenset({"auto", "bf16"})
-# `splash serve --max-concurrent-requests` accepts 1-8.
-SPLASH_MAX_CONCURRENT_REQUESTS = 8
+SPLASH_MAX_CONCURRENT_REQUESTS = 64
 
 
 @dataclass
@@ -763,6 +793,9 @@ class HuggingFaceSettings:
     endpoint: str = ""  # Empty string = use HF default (https://huggingface.co)
     hf_cache_enabled: bool = True
     token: str = ""
+    unavailable_hf_cache_dir: Path | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
@@ -910,6 +943,7 @@ class LoggingSettings:
 
     log_dir: str | None = None  # None means {base_path}/logs
     retention_days: int = 7  # Number of days to keep rotated log files
+    save_to_disk: bool = True
 
     def get_log_dir(self, base_path: Path) -> Path:
         """
@@ -930,6 +964,7 @@ class LoggingSettings:
         return {
             "log_dir": self.log_dir,
             "retention_days": self.retention_days,
+            "save_to_disk": self.save_to_disk,
         }
 
     @classmethod
@@ -938,6 +973,7 @@ class LoggingSettings:
         return cls(
             log_dir=data.get("log_dir"),
             retention_days=data.get("retention_days", 7),
+            save_to_disk=data.get("save_to_disk", True),
         )
 
 
@@ -1036,6 +1072,7 @@ class IntegrationSettings:
     openclaw_model: str | None = None
     hermes_model: str | None = None
     pi_model: str | None = None
+    omp_model: str | None = None
     vibe_model: str | None = None
     copilot_model: str | None = None
     dsh_model: str | None = None
@@ -1058,7 +1095,7 @@ class IntegrationSettings:
     # External engines: Splash (omlx/engine/splash.py). An empty path means
     # oMLX looks for an installed launcher itself.
     splash_path: str | None = None
-    splash_kv_format: str = "int8"  # "int8" | "bf16"
+    splash_kv_format: str = "int8"  # "int8" | "bf16" | "nvfp4"
     splash_activations: str = "bf16"  # "auto" | "bf16" (Splash 1.6.1+)
     splash_max_memory_gb: float | None = None  # None = what the ceiling leaves
     splash_ssd_cache_gb: float | None = None  # None = oMLX's SSD cache size
@@ -1066,6 +1103,7 @@ class IntegrationSettings:
     splash_ane_prefill: bool = True
     splash_max_concurrent_requests: int | None = None  # None = Splash's default
     splash_strict_thinking: bool = False
+    splash_exact_cached_states: bool = False
     transformers_engine_enabled: bool = False
     latest_transformers_enabled: bool = False
 
@@ -1077,6 +1115,7 @@ class IntegrationSettings:
             "openclaw_model": self.openclaw_model,
             "hermes_model": self.hermes_model,
             "pi_model": self.pi_model,
+            "omp_model": self.omp_model,
             "vibe_model": self.vibe_model,
             "copilot_model": self.copilot_model,
             "dsh_model": self.dsh_model,
@@ -1104,6 +1143,7 @@ class IntegrationSettings:
             "splash_ane_prefill": self.splash_ane_prefill,
             "splash_max_concurrent_requests": self.splash_max_concurrent_requests,
             "splash_strict_thinking": self.splash_strict_thinking,
+            "splash_exact_cached_states": self.splash_exact_cached_states,
             "transformers_engine_enabled": self.transformers_engine_enabled,
             "latest_transformers_enabled": self.latest_transformers_enabled,
         }
@@ -1117,6 +1157,7 @@ class IntegrationSettings:
             openclaw_model=data.get("openclaw_model"),
             hermes_model=data.get("hermes_model"),
             pi_model=data.get("pi_model"),
+            omp_model=data.get("omp_model"),
             vibe_model=data.get("vibe_model"),
             copilot_model=data.get("copilot_model"),
             dsh_model=data.get("dsh_model"),
@@ -1152,6 +1193,7 @@ class IntegrationSettings:
             splash_ane_prefill=data.get("splash_ane_prefill", True),
             splash_max_concurrent_requests=data.get("splash_max_concurrent_requests"),
             splash_strict_thinking=data.get("splash_strict_thinking", False),
+            splash_exact_cached_states=data.get("splash_exact_cached_states", False),
             transformers_engine_enabled=data.get("transformers_engine_enabled", False),
             latest_transformers_enabled=data.get("latest_transformers_enabled", False),
         )
@@ -1640,10 +1682,10 @@ class GlobalSettings:
     def get_hf_cache_dir(self) -> Path:
         """Return the standard HuggingFace Hub cache directory."""
         if hf_hub_cache := os.getenv("HF_HUB_CACHE"):
-            return Path(hf_hub_cache).expanduser().resolve()
+            return resolve_model_dir(hf_hub_cache)
         if hf_home := os.getenv("HF_HOME"):
-            return (Path(hf_home).expanduser() / "hub").resolve()
-        return (Path.home() / ".cache" / "huggingface" / "hub").resolve()
+            return resolve_model_dir(Path(hf_home) / "hub")
+        return resolve_model_dir(Path.home() / ".cache" / "huggingface" / "hub")
 
     def get_effective_model_dirs(
         self, model_dirs: list[str] | None = None
@@ -1652,15 +1694,23 @@ class GlobalSettings:
         if model_dirs is None:
             configured = self.model.get_model_dirs(self.base_path)
         elif model_dirs:
-            configured = [Path(d).expanduser().resolve() for d in model_dirs]
+            configured = [resolve_model_dir(d) for d in model_dirs]
         else:
             configured = [self.base_path / "models"]
         effective: list[Path] = []
         seen: set[Path] = set()
 
         def add(path: Path, *, require_exists: bool = False) -> None:
-            resolved = path.expanduser().resolve()
-            if require_exists and not resolved.exists():
+            resolved = resolve_model_dir(path)
+            try:
+                if require_exists:
+                    resolved.stat()
+            except (FileNotFoundError, NotADirectoryError):
+                return
+            except OSError as e:
+                if self.huggingface.unavailable_hf_cache_dir != resolved:
+                    logger.warning(f"Hugging Face cache unavailable, skipping: {e}")
+                self.huggingface.unavailable_hf_cache_dir = resolved
                 return
             if resolved in seen:
                 return
@@ -1803,15 +1853,14 @@ class GlobalSettings:
         # settings so discovery finds them again after reconnection.
         model_dirs = self.model.get_model_dirs(self.base_path)
         for directory in model_dirs:
-            if not directory.exists():
-                try:
-                    directory.mkdir(parents=True, exist_ok=True)
+            try:
+                if create_model_dir(directory):
                     logger.debug(f"Created directory: {directory}")
-                except OSError as e:
-                    logger.warning(
-                        f"Model directory unavailable, skipping: {directory} ({e})"
-                    )
-                    continue
+            except OSError as e:
+                logger.warning(
+                    f"Model directory unavailable, skipping: {directory} ({e})"
+                )
+                continue
 
             access_error = model_directory_access_error(directory)
             if access_error is not None:
@@ -2153,6 +2202,7 @@ class GlobalSettings:
             initial_cache_blocks=self.cache.initial_cache_blocks,
             paged_ssd_cache_dir=str(ssd_dir) if ssd_dir else None,
             hot_cache_only=self.cache.hot_cache_only,
+            cache_compression=self.cache.cache_compression,
             paged_ssd_cache_max_size=self.cache.get_ssd_cache_max_size_bytes(
                 self.base_path
             ),

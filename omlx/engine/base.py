@@ -104,7 +104,8 @@ async def _run_scheduler_preflight_with_cleanup_retry(
     request state, synchronizes a stream, or clears the Metal pool, so active
     batched work is not interrupted.
     """
-    deadline = time.monotonic() + _PREFLIGHT_CLEANUP_WAIT_TIMEOUT_S
+    started = time.monotonic()
+    deadline = started + _PREFLIGHT_CLEANUP_WAIT_TIMEOUT_S
     waited_for_cleanup = False
 
     while True:
@@ -126,6 +127,14 @@ async def _run_scheduler_preflight_with_cleanup_retry(
             cleanup_pending_fn() is True if callable(cleanup_pending_fn) else False
         )
         now = time.monotonic()
+        if cleanup_pending:
+            deadline = max(
+                deadline,
+                min(
+                    started + scheduler.route_preflight_store_timeout_s(),
+                    now + _PREFLIGHT_CLEANUP_WAIT_TIMEOUT_S,
+                ),
+            )
         if cleanup_pending and now < deadline:
             if not waited_for_cleanup:
                 waited_for_cleanup = True
@@ -170,7 +179,7 @@ async def _run_scheduler_preflight_with_cleanup_retry(
             _preflight_logger.warning(
                 "Post-request cache cleanup did not settle within %.1fs before "
                 "preflight for request %s; using the current memory snapshot",
-                _PREFLIGHT_CLEANUP_WAIT_TIMEOUT_S,
+                deadline - started,
                 request_id or "preflight",
             )
 
@@ -255,6 +264,11 @@ class BaseEngine(ABC):
         """
 
         return False
+
+    @property
+    def unsupported_request_fields(self) -> tuple[str, ...]:
+        """Sampling fields the API rejects because the engine cannot apply them."""
+        return ()
 
     @property
     def supports_logprobs(self) -> bool:
@@ -374,12 +388,16 @@ class BaseEngine(ABC):
                 for probe in ("A", "B")
             )
             if isinstance(a, str) and isinstance(b, str):
+                a, b = (getattr(p, "token_ids", p) for p in (a, b))
                 n = next(
                     (i for i, (x, y) in enumerate(zip(a, b)) if x != y),
                     min(len(a), len(b)),
                 )
                 if n:
-                    ids = list(self.tokenizer.encode(a[:n]))
+                    shared = a[:n]
+                    if isinstance(shared, str):
+                        shared = self.tokenizer.encode(shared)
+                    ids = list(shared)
         except Exception as e:
             logger.debug(f"System prefix calc failed: {e}")
         cache[key] = ids

@@ -48,7 +48,7 @@ def repack(weight, scale):
     return weight.view(mx.uint32), scales[:, : cols // _MX_GROUP], ok
 
 
-def _convert_shard(raw, pending, n_experts, draft=False):
+def _convert_shard(raw, pending, n_experts, draft=False, lazy=False):
     out, checks = {}, {}
     for key, value in raw.items():
         if (key.startswith(_DRAFT_PREFIX) and not draft) or key.endswith("_scale_inv"):
@@ -88,7 +88,8 @@ def _convert_shard(raw, pending, n_experts, draft=False):
         stem = f"model.{kind}.{layer}.block_sparse_moe.experts.{projection}"
         out[stem + ".weight"] = mx.stack([experts[e][0] for e in range(n_experts)])
         out[stem + ".scales"] = mx.stack([experts[e][1] for e in range(n_experts)])
-    mx.eval(out)
+    if not lazy:
+        mx.eval(out)
     return out
 
 
@@ -102,10 +103,11 @@ def _quantization(weights):
     return specs
 
 
-def _load_oq_build(model, path, quantization, draft):
+def _load_oq_build(model, path, quantization, draft, lazy):
     weights, draft_weights = {}, {}
     for shard in sorted(path.glob("*.safetensors")):
-        for key, value in _load_shard(shard).items():
+        values = mx.load(str(shard)) if lazy else _load_shard(shard)
+        for key, value in values.items():
             if not key.startswith(_OQ_DRAFT_PREFIX):
                 weights[key] = value
             elif draft:
@@ -125,17 +127,18 @@ def _load_oq_build(model, path, quantization, draft):
     model.load_weights(list(weights.items()), strict=True)
 
 
-def load(path, *, trust_remote_code=False, processor=True):
+def load(path, *, trust_remote_code=False, processor=True, lazy=False):
     """Load the FP4 or FP8 release repacked to mxfp4 and mxfp8, or an oQ build."""
     path = Path(path)
     raw_config = json.loads((path / "config.json").read_text())
     oq_build = raw_config.get("quantization")
     if oq_build is None and not is_ernie5_5_release_config(raw_config):
         raise ValueError(f"oMLX serves ERNIE 5.5 Flash Preview from {_RELEASES}")
-    if processor and not trust_remote_code:
-        raise ValueError(
-            "ERNIE 5.5 renders chats with tokenizer code shipped in the model "
-            "repository. Enable Trust Remote Code for this model to load it."
+    tokenizer = None
+    if processor:
+        # transformers: AutoTokenizer reads config.json and has no ernie5_5_moe config.
+        tokenizer = AutoTokenizer.from_pretrained(
+            path, trust_remote_code=trust_remote_code, config=PreTrainedConfig()
         )
     config = ModelConfig.from_dict(raw_config)
     model = Model(config)
@@ -143,8 +146,8 @@ def load(path, *, trust_remote_code=False, processor=True):
     if draft:
         model.language_model.dspark = DSpark(config)
     if oq_build is not None:
-        _load_oq_build(model, path, oq_build, draft)
-        return _finish(model, path, processor)
+        _load_oq_build(model, path, oq_build, draft, lazy)
+        return _finish(model, tokenizer, lazy=lazy)
     weight_map = json.loads((path / "model.safetensors.index.json").read_text())[
         "weight_map"
     ]
@@ -157,8 +160,10 @@ def load(path, *, trust_remote_code=False, processor=True):
     )
     pending, weights = {}, {}
     for number, shard in enumerate(shards):
-        raw = _load_shard(path / shard)
-        weights.update(_convert_shard(raw, pending, config.n_routed_experts, draft))
+        raw = mx.load(str(path / shard)) if lazy else _load_shard(path / shard)
+        weights.update(
+            _convert_shard(raw, pending, config.n_routed_experts, draft, lazy)
+        )
         if number % 16 == 0:
             logger.info(
                 "ERNIE 5.5 loaded %d/%d shards (%.1f GiB active)",
@@ -171,7 +176,7 @@ def load(path, *, trust_remote_code=False, processor=True):
     specs = _quantization(weights)
     nn.quantize(language_model, class_predicate=lambda name, _: specs.get(name, False))
     language_model.load_weights(list(weights.items()), strict=True)
-    return _finish(model, path, processor)
+    return _finish(model, tokenizer, lazy=lazy)
 
 
 def draft_head_bytes(path):
@@ -182,20 +187,17 @@ def draft_head_bytes(path):
     return values // 2 + values // _MX_GROUP
 
 
-def _finish(model, path, processor):
+def _finish(model, tokenizer, *, lazy=False):
     language_model = model.language_model
     if "dspark" in language_model:
         language_model.dspark.head = nn.QuantizedLinear.from_linear(
             language_model.lm_head, group_size=_MX_GROUP, bits=4, mode="mxfp4"
         )
-    mx.eval(model.parameters())
+    if not lazy:
+        mx.eval(model.parameters())
     model.eval()
     language_model.configure_mtp(True, get_mtp_depth())
     language_model._omlx_mtp_depth_fixed = is_mtp_depth_fixed()
-    if not processor:
+    if tokenizer is None:
         return model, None
-    # transformers: AutoTokenizer reads config.json and has no ernie5_5_moe config.
-    tokenizer = AutoTokenizer.from_pretrained(
-        path, trust_remote_code=True, config=PreTrainedConfig()
-    )
     return model, Processor(tokenizer)

@@ -19,10 +19,9 @@ read. Any other reader of the slot evaluates the lazy replay normally.
 
 The arithmetic follows the stock chain: the per-row reduction order of
 ``gated_delta_update``, the bf16 or fp16 rounding points of ``compute_g`` and
-``sigmoid``, MLX ``rms_norm`` and ``_precise_swiglu``. The decay helpers use
-precise transcendentals, and the SiLU gate follows the installed MLX build. The result is bit-exact on M3 and
-later GPUs. On M1/M2 MLX's own softplus rounds very small values differently,
-so the decay of such rows can differ by one ulp.
+``sigmoid``, MLX ``rms_norm`` and ``_precise_swiglu``. The decay helpers call
+the same exponential and logarithm as MLX's softplus, and the SiLU gate follows
+the installed MLX build.
 """
 
 from __future__ import annotations
@@ -57,7 +56,7 @@ inline float gdn_decay(InT a, InT dt, float neg_a) {
                || hi == metal::numeric_limits<InT>::infinity()) {
         sp = hi;
     } else {
-        InT e = static_cast<InT>(metal::precise::exp(static_cast<float>(lo - hi)));
+        InT e = metal::exp(lo - hi);
         float xp1 = 1.0f + static_cast<float>(e);
         InT l1p;
         if (xp1 == metal::numeric_limits<float>::max()) {
@@ -65,7 +64,7 @@ inline float gdn_decay(InT a, InT dt, float neg_a) {
         } else if (xp1 == 1.0f) {
             l1p = e;
         } else {
-            l1p = static_cast<InT>(e * (metal::precise::log(xp1) / (xp1 - 1.0f)));
+            l1p = static_cast<InT>(e * (metal::log(xp1) / (xp1 - 1.0f)));
         }
         sp = hi + l1p;
     }
@@ -80,7 +79,7 @@ inline float gdn_beta(InT x) {
 }
 
 // MLX's half softplus rounds every half op, which fast math would
-// fuse away here, so each step runs in float and rounds to half explicitly.
+// fuse away here, so each sum runs in float and rounds to half explicitly.
 inline half gdn_h(float x) {
     return static_cast<half>(x);
 }
@@ -97,7 +96,7 @@ inline float gdn_decay(half a, half dt, float neg_a) {
         sp = hi;
     } else {
         half d = gdn_h(static_cast<float>(lo) - static_cast<float>(hi));
-        float e = static_cast<float>(gdn_h(metal::precise::exp(static_cast<float>(d))));
+        float e = static_cast<float>(metal::exp(d));
         // MLX's float log1p on the half exp; the sum rounds once.
         float xp1 = 1.0f + e;
         float l1p;
@@ -106,7 +105,7 @@ inline float gdn_decay(half a, half dt, float neg_a) {
         } else if (xp1 == 1.0f) {
             l1p = e;
         } else {
-            l1p = e * metal::precise::divide(metal::precise::log(xp1), xp1 - 1.0f);
+            l1p = e * metal::precise::divide(metal::log(xp1), xp1 - 1.0f);
         }
         sp = gdn_h(static_cast<float>(hi) + l1p);
     }
@@ -766,8 +765,8 @@ def deferred_states_ready(cache, index, length) -> bool:
 def record_deferred_states(cache, index, start, final, length, resolve):
     """Record a recurrent slot without its per-token states: a commit keeping
     ``0 < m < length`` tokens assigns ``resolve(m)`` (a lazy recomputation
-    of the state after ``m`` tokens), ``m = length`` keeps ``final`` and
-    ``m = 0`` restores ``start``."""
+    of the state after ``m`` tokens), ``m = length`` keeps ``final``, or resolves
+    too without one, and ``m = 0`` restores ``start``."""
     transaction = cache._speculation
     transaction["records"][int(index)] = ("deferred", start, final, int(length), resolve)
 
@@ -776,7 +775,7 @@ def _commit_deferred(cache, index, record, lengths):
     _, start, final, length, resolve = record
     if all(value == 0 for value in lengths):
         cache[index] = start
-    elif all(value == length for value in lengths):
+    elif final is not None and all(value == length for value in lengths):
         cache[index] = final
     elif len(set(lengths)) == 1:
         cache[index] = resolve(lengths[0])
